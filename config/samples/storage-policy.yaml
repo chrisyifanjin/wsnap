@@ -59,6 +59,19 @@ spec:
              (!has(object.metadata.generateName) ||
               !object.metadata.generateName.startsWith('wsnap-rescue-'))))
       message: "only the wsnap controller may create or delete wsnap-rescue- PVCs"
+    # A namespace caller can otherwise remove the managed label or resize a
+    # bound rescue claim after wsnap validates it. Storage controllers
+    # may still update status, binding metadata, and protection finalizers.
+    - expression: >-
+        request.operation != 'UPDATE' ||
+        !object.metadata.name.startsWith('wsnap-rescue-') ||
+        request.userInfo.username ==
+          'system:serviceaccount:wsnap-system:wsnap-controller' ||
+        (object.spec == oldObject.spec &&
+         has(object.metadata.labels) &&
+         'app.kubernetes.io/managed-by' in object.metadata.labels &&
+         object.metadata.labels['app.kubernetes.io/managed-by'] == 'wsnap')
+      message: "only the wsnap controller may change a rescue PVC spec or managed label"
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding

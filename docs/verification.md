@@ -480,8 +480,9 @@ PVC identity and provisioning checks:
   that every defined scenario belongs to exactly one group before setup.
 - The same storage-policy scenario denies non-controller creation and
   deletion of reserved rescue PVCs, allows controller creation and deletion,
-  leaves ordinary PVC updates and deletion available, and lets a terminating
-  namespace collect its remaining rescue claim.
+  rejects removal of a rescue PVC's managed label, allows unrelated metadata
+  updates, leaves ordinary PVC updates and deletion available, and lets a
+  terminating namespace collect its remaining rescue claim.
 - The API server rejects changes to `Workspace.spec.repositoryName` while
   allowing unrelated Workspace updates (`scenario_workspace_identity`).
   To use another `SnapshotRepository`, create a new Workspace and migrate
