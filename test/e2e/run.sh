@@ -372,7 +372,13 @@ scenario_storage_policy() {
 	fi
 	[[ $rejected == *'only the wsnap controller may create or delete wsnap-rescue- PVCs'* ]] || die "generated rescue name failed for an unexpected reason: $rejected"
 	storage_policy_pvc_yaml "$policy_ns" wsnap-rescue-controller wsnap-safe 1Gi |
+		sed 's/metadata: {/metadata: {labels: {app.kubernetes.io\/managed-by: wsnap}, /' |
 		kubectl --as=system:serviceaccount:wsnap-system:wsnap-controller create -f - >/dev/null
+	if rejected=$(kubectl -n "$policy_ns" label pvc wsnap-rescue-controller app.kubernetes.io/managed-by- 2>&1); then
+		die "a namespace caller removed the managed label from a rescue claim"
+	fi
+	[[ $rejected == *'only the wsnap controller may change a rescue PVC spec or managed label'* ]] || die "rescue label update failed for an unexpected reason: $rejected"
+	kubectl -n "$policy_ns" annotate pvc wsnap-rescue-controller wsnap.dev/policy-probe=allowed >/dev/null
 	if rejected=$(kubectl -n "$policy_ns" delete pvc wsnap-rescue-controller 2>&1); then
 		die "a non-controller caller deleted a wsnap rescue claim"
 	fi
@@ -401,11 +407,12 @@ scenario_storage_policy() {
 	# Namespace teardown must still collect rescue claims. A policy that
 	# blocks the namespace controller here would leave Terminating forever.
 	storage_policy_pvc_yaml "$policy_ns" wsnap-rescue-namespace wsnap-safe 1Gi |
+		sed 's/metadata: {/metadata: {labels: {app.kubernetes.io\/managed-by: wsnap}, /' |
 		kubectl --as=system:serviceaccount:wsnap-system:wsnap-controller create -f - >/dev/null
 	kubectl delete namespace "$policy_ns" --wait=true --timeout=90s >/dev/null
 	kubectl delete validatingadmissionpolicybinding wsnap-storage-class.wsnap.dev >/dev/null
 	kubectl delete validatingadmissionpolicy wsnap-storage-class.wsnap.dev >/dev/null
-	pass "reviewed PVC and controller rescue claim admitted; unreviewed class, reserved rescue name and deletion, 20Gi claim, and namespace quota overflow rejected; namespace deletion completed"
+	pass "reviewed PVC and controller rescue claim admitted; unreviewed class, reserved rescue name, rescue label mutation and deletion, 20Gi claim, and namespace quota overflow rejected; namespace deletion completed"
 }
 
 scenario_pvc() {
