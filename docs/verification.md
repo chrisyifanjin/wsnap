@@ -370,6 +370,12 @@ Found by the fourth independent review, and fixed:
   the shared isolation check now rejects every workload-mounted service
   account token outside wsnap's broker audience unless the operator opts in
   (`TestOtherAudienceTokensNeedOptIn`, `TestCheckWorkerIsolation`).
+- **A node mount could bypass volume isolation.** The API server previously
+  admitted workspace Pods whose workloads mounted kubelet's Pod storage or
+  a privileged workload container. These can reach the sidecar's projected
+  token on the node, so the shared isolation check now refuses them, including
+  privileged ephemeral containers (`TestFailClosed`, `TestCheckWorkerIsolation`,
+  `TestEphemeralContainersCannotReachTheSidecar`).
 - **Some outages still answered 4xx** (gateway TokenReview and access
   reviews, restore-request reads). They now answer 503.
 - **The workload kept the API token** (found by the end-to-end suite

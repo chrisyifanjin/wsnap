@@ -8,7 +8,9 @@ wsnap.
 - Kubernetes 1.30 or later: native sidecars, and the `sleep` preStop
   action of the controller (on by default from 1.30). Tested on 1.37.
 - A Pod Security level of `baseline` or `privileged` in workspace
-  namespaces: the agent runs as root with a few capabilities.
+  namespaces: the agent runs as root with a few capabilities. wsnap still
+  refuses workload containers that mount `hostPath` volumes or run
+  privileged, which could read the wsnap agent's token from the node.
 - A default dynamic StorageClass for the sample Pod, or set
   `storageClassName` in its volume claim. For node-local disks, use a dynamic
   local provisioner (TopoLVM, OpenEBS LVM LocalPV, rancher local-path) with

@@ -14,6 +14,8 @@ import (
 // admission) and the broker (at every request) apply the same rules:
 //
 //   - no shared process namespace (it exposes the sidecar's /proc);
+//   - no workload-mounted hostPath volumes or privileged workload containers,
+//     which can read the agent's projected token from the node;
 //   - no ephemeral container that targets the sidecar;
 //   - no workload container (init, regular or ephemeral) that mounts a
 //     volume the sidecar mounts, except the workspace volume and ConfigMap
@@ -27,6 +29,9 @@ func CheckIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) error 
 		return fmt.Errorf("shareProcessNamespace and hostPID let the workload read the sidecar's environment and files through /proc; turn them off")
 	}
 	sidecar := SidecarName(pod)
+	if err := checkHostAccess(pod, sidecar); err != nil {
+		return err
+	}
 	workspaceVolume := pod.Annotations[wsnapv1.AnnotationVolume]
 	if workspaceVolume == "" {
 		workspaceVolume = wsnapv1.DefaultVolumeName
@@ -72,6 +77,9 @@ func CheckWorkerIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) 
 	if sharesProcesses(pod) {
 		return fmt.Errorf("shareProcessNamespace and hostPID are not allowed in worker mode")
 	}
+	if err := checkHostAccess(pod, ""); err != nil {
+		return err
+	}
 	wsnapTokens, otherTokens := tokenVolumes(pod, audience)
 	if len(wsnapTokens) > 0 {
 		return fmt.Errorf("workload Pod may not project a wsnap token in worker mode")
@@ -83,6 +91,36 @@ func CheckWorkerIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) 
 
 func sharesProcesses(pod *corev1.Pod) bool {
 	return ptr.Deref(pod.Spec.ShareProcessNamespace, false) || pod.Spec.HostPID
+}
+
+func checkHostAccess(pod *corev1.Pod, sidecar string) error {
+	hostPaths := map[string]bool{}
+	for _, v := range pod.Spec.Volumes {
+		if v.HostPath != nil {
+			hostPaths[v.Name] = true
+		}
+	}
+	if err := eachWorkloadMount(pod, sidecar, func(kind, name string, m corev1.VolumeMount) error {
+		if hostPaths[m.Name] {
+			return fmt.Errorf("%s %q mounts hostPath volume %q, which can expose the wsnap agent's token on the node", kind, name, m.Name)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, list := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for _, c := range list {
+			if c.Name != sidecar && c.SecurityContext != nil && ptr.Deref(c.SecurityContext.Privileged, false) {
+				return fmt.Errorf("privileged workload container %q can access the node and the wsnap agent's token", c.Name)
+			}
+		}
+	}
+	for _, c := range pod.Spec.EphemeralContainers {
+		if c.SecurityContext != nil && ptr.Deref(c.SecurityContext.Privileged, false) {
+			return fmt.Errorf("privileged ephemeral container %q can access the node and the wsnap agent's token", c.Name)
+		}
+	}
+	return nil
 }
 
 // tokenVolumes finds projected service account tokens for the broker and

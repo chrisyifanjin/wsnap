@@ -1138,6 +1138,39 @@ spec:
 EOF
 )
 	[[ $out == *"service account token outside wsnap's broker audience"* ]] || die "a Pod with an explicit API audience token was admitted: $out"
+	out=$(kubectl apply --dry-run=server -f - 2>&1 <<EOF || true
+apiVersion: v1
+kind: Pod
+metadata: {name: bad-hostpath, namespace: $NS, labels: {wsnap.dev/workspace: ws-bad, wsnap.dev/repository: restic-s3}}
+spec:
+  containers:
+  - name: agent
+    image: alpine:3.22
+    volumeMounts: [{name: workspace, mountPath: /workspace}, {name: node-pods, mountPath: /node-pods}]
+  volumes:
+  - name: workspace
+    emptyDir: {}
+  - name: node-pods
+    hostPath: {path: /var/lib/kubelet/pods, type: Directory}
+EOF
+)
+	[[ $out == *"hostPath volume"* ]] || die "a Pod could reach node Pod volumes: $out"
+	out=$(kubectl apply --dry-run=server -f - 2>&1 <<EOF || true
+apiVersion: v1
+kind: Pod
+metadata: {name: bad-privileged, namespace: $NS, labels: {wsnap.dev/workspace: ws-bad, wsnap.dev/repository: restic-s3}}
+spec:
+  containers:
+  - name: agent
+    image: alpine:3.22
+    securityContext: {privileged: true}
+    volumeMounts: [{name: workspace, mountPath: /workspace}]
+  volumes:
+  - name: workspace
+    emptyDir: {}
+EOF
+)
+	[[ $out == *"privileged workload container"* ]] || die "a privileged workload Pod was admitted: $out"
 	out=$(kubectl apply -f - 2>&1 <<EOF || true
 apiVersion: v1
 kind: Pod
@@ -1147,7 +1180,7 @@ spec:
 EOF
 )
 	[[ $out == *"has no volume"* ]] || die "a Pod without a workspace volume was admitted: $out"
-	pass "unsafe Pods are refused at admission (default and explicit-audience API tokens, missing workspace volume)"
+	pass "unsafe Pods are refused at admission (API tokens, hostPath, privileged workload, missing workspace volume)"
 
 	kubectl -n wsnap-system scale deploy/wsnap-controller --replicas=0 >/dev/null
 	wait_for 90 "controller down" no_pods wsnap-system app.kubernetes.io/name=wsnap-controller
