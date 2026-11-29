@@ -39,7 +39,7 @@ func parseFlags() options {
 	flag.BoolVar(&o.leaderElect, "leader-elect", false, "enable leader election for the reconcilers")
 	flag.StringVar(&o.tlsCert, "tls-cert-file", "", "serve the broker over TLS with this certificate (reloaded on change)")
 	flag.StringVar(&o.tlsKey, "tls-key-file", "", "private key for --tls-cert-file")
-	flag.BoolVar(&o.allowAPIToken, "allow-automounted-tokens", false, "accept workload Pods that mount the default API token")
+	flag.BoolVar(&o.allowAPIToken, "allow-automounted-tokens", false, "accept workload Pods that mount projected service account tokens outside the broker's audience")
 	flag.Float64Var(&o.podRate, "pod-rate", 1, "broker requests per second allowed per Pod")
 	flag.IntVar(&o.podBurst, "pod-burst", 20, "broker request burst allowed per Pod")
 	flag.StringVar(&o.agentCA, "agent-ca-configmap", "", "ConfigMap (key ca.crt) in workload namespaces that Jobs mount to trust a TLS broker")

@@ -124,7 +124,7 @@ The controller flags:
 | `--broker-plain-addr` | empty | Also serve plain HTTP here (`:8080`) for agents started before an upgrade to TLS. |
 | `--tls-cert-file`, `--tls-key-file` | empty | Serve the broker with your own certificate (cert-manager). Reloaded when the files change. |
 | `--agent-ca-configmap` | empty | With your own certificate: ConfigMap (key `ca.crt`) in workload namespaces that sidecars and Jobs mount to trust the broker. |
-| `--allow-automounted-tokens` | `false` | Accept Pods that mount the default API token. Do not use this with untrusted code. |
+| `--allow-automounted-tokens` | `false` | Accept Pods whose workload mounts any projected service account token outside the broker's audience. Do not use this with untrusted code. |
 | `--pod-rate`, `--pod-burst` | `1`, `20` | Broker requests per second per Pod. |
 | `--webhook-manage-certs` | `true` | Generate the webhook certificate. Set `false` to use cert-manager. |
 | `--leader-elect` | `false` (`true` in the manifests) | Run reconcilers on one replica. |

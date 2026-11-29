@@ -1118,6 +1118,26 @@ EOF
 	local out
 	out=$(labels_only_pod bad-1 ws-bad "  automountServiceAccountToken: true" 2>&1 || true)
 	[[ $out == *"automountServiceAccountToken is true"* ]] || die "a Pod with an API token was admitted: $out"
+	out=$(kubectl apply --dry-run=server -f - 2>&1 <<EOF || true
+apiVersion: v1
+kind: Pod
+metadata: {name: bad-explicit-audience, namespace: $NS, labels: {wsnap.dev/workspace: ws-bad, wsnap.dev/repository: restic-s3}}
+spec:
+  containers:
+  - name: agent
+    image: alpine:3.22
+    command: [sleep, infinity]
+    volumeMounts: [{name: workspace, mountPath: /workspace}, {name: api-token, mountPath: /var/run/explicit-api}]
+  volumes:
+  - name: workspace
+    emptyDir: {}
+  - name: api-token
+    projected:
+      sources:
+      - serviceAccountToken: {audience: https://kubernetes.default.svc.cluster.local, path: token}
+EOF
+)
+	[[ $out == *"service account token outside wsnap's broker audience"* ]] || die "a Pod with an explicit API audience token was admitted: $out"
 	out=$(kubectl apply -f - 2>&1 <<EOF || true
 apiVersion: v1
 kind: Pod
@@ -1127,7 +1147,7 @@ spec:
 EOF
 )
 	[[ $out == *"has no volume"* ]] || die "a Pod without a workspace volume was admitted: $out"
-	pass "unsafe Pods are refused at admission (API token, missing workspace volume)"
+	pass "unsafe Pods are refused at admission (default and explicit-audience API tokens, missing workspace volume)"
 
 	kubectl -n wsnap-system scale deploy/wsnap-controller --replicas=0 >/dev/null
 	wait_for 90 "controller down" no_pods wsnap-system app.kubernetes.io/name=wsnap-controller

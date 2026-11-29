@@ -365,6 +365,11 @@ Found by the fourth independent review, and fixed:
   (which holds the engine configuration with storage credentials). The
   webhook and the broker now share one isolation check that refuses both
   (`TestWorkloadCannotReachAgentSecretsOrTheAPI`).
+- **An explicit audience could still yield an API token.** The default
+  API-server audience may be requested explicitly in a projected token, so
+  the shared isolation check now rejects every workload-mounted service
+  account token outside wsnap's broker audience unless the operator opts in
+  (`TestOtherAudienceTokensNeedOptIn`, `TestCheckWorkerIsolation`).
 - **Some outages still answered 4xx** (gateway TokenReview and access
   reviews, restore-request reads). They now answer 503.
 - **The workload kept the API token** (found by the end-to-end suite
