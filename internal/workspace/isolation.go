@@ -19,9 +19,9 @@ import (
 //     volume the sidecar mounts, except the workspace volume and ConfigMap
 //     volumes: the wsnap token, and the sidecar's state directory, which
 //     holds the engine's configuration with storage credentials;
-//   - unless allowAPIToken, no workload container that mounts a projected
-//     service account token for the API server (no audience), as a copied
-//     "kube-api-access" volume would.
+//   - unless allowAPIToken, no workload container that mounts any projected
+//     service account token outside the broker's audience. An explicit
+//     audience can still be the API server's accepted audience.
 func CheckIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) error {
 	if sharesProcesses(pod) {
 		return fmt.Errorf("shareProcessNamespace and hostPID let the workload read the sidecar's environment and files through /proc; turn them off")
@@ -31,7 +31,7 @@ func CheckIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) error 
 	if workspaceVolume == "" {
 		workspaceVolume = wsnapv1.DefaultVolumeName
 	}
-	wsnapTokens, apiTokens := tokenVolumes(pod, audience)
+	wsnapTokens, otherTokens := tokenVolumes(pod, audience)
 	private := map[string]string{} // volume name -> why it is private
 	for name := range wsnapTokens {
 		private[name] = "the wsnap token"
@@ -61,7 +61,7 @@ func CheckIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) error 
 		if why := private[m.Name]; why != "" {
 			return fmt.Errorf("%s %q mounts volume %q (%s); only the %q container may", kind, name, m.Name, why, sidecar)
 		}
-		return apiTokenError(kind, name, m, apiTokens, allowAPIToken)
+		return serviceAccountTokenError(kind, name, m, otherTokens, allowAPIToken)
 	})
 }
 
@@ -72,12 +72,12 @@ func CheckWorkerIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) 
 	if sharesProcesses(pod) {
 		return fmt.Errorf("shareProcessNamespace and hostPID are not allowed in worker mode")
 	}
-	wsnapTokens, apiTokens := tokenVolumes(pod, audience)
+	wsnapTokens, otherTokens := tokenVolumes(pod, audience)
 	if len(wsnapTokens) > 0 {
 		return fmt.Errorf("workload Pod may not project a wsnap token in worker mode")
 	}
 	return eachWorkloadMount(pod, "", func(kind, name string, m corev1.VolumeMount) error {
-		return apiTokenError(kind, name, m, apiTokens, allowAPIToken)
+		return serviceAccountTokenError(kind, name, m, otherTokens, allowAPIToken)
 	})
 }
 
@@ -85,11 +85,11 @@ func sharesProcesses(pod *corev1.Pod) bool {
 	return ptr.Deref(pod.Spec.ShareProcessNamespace, false) || pod.Spec.HostPID
 }
 
-// tokenVolumes finds the Pod's projected service account tokens: those
-// for the broker's audience, and those for the API server (no audience),
-// as a copied "kube-api-access" volume would be.
-func tokenVolumes(pod *corev1.Pod, audience string) (wsnapTokens, apiTokens map[string]bool) {
-	wsnapTokens, apiTokens = map[string]bool{}, map[string]bool{}
+// tokenVolumes finds projected service account tokens for the broker and
+// for every other audience. A nonempty audience can authenticate to the
+// API server, depending on its configuration.
+func tokenVolumes(pod *corev1.Pod, audience string) (wsnapTokens, otherTokens map[string]bool) {
+	wsnapTokens, otherTokens = map[string]bool{}, map[string]bool{}
 	for _, v := range pod.Spec.Volumes {
 		if v.Projected == nil {
 			continue
@@ -99,18 +99,18 @@ func tokenVolumes(pod *corev1.Pod, audience string) (wsnapTokens, apiTokens map[
 				switch t.Audience {
 				case audience:
 					wsnapTokens[v.Name] = true
-				case "":
-					apiTokens[v.Name] = true
+				default:
+					otherTokens[v.Name] = true
 				}
 			}
 		}
 	}
-	return wsnapTokens, apiTokens
+	return wsnapTokens, otherTokens
 }
 
-func apiTokenError(kind, name string, m corev1.VolumeMount, apiTokens map[string]bool, allowAPIToken bool) error {
-	if apiTokens[m.Name] && !allowAPIToken {
-		return fmt.Errorf("%s %q mounts volume %q, an API server token; untrusted containers must not hold one", kind, name, m.Name)
+func serviceAccountTokenError(kind, name string, m corev1.VolumeMount, otherTokens map[string]bool, allowAPIToken bool) error {
+	if otherTokens[m.Name] && !allowAPIToken {
+		return fmt.Errorf("%s %q mounts volume %q, a service account token outside wsnap's broker audience; untrusted containers must not hold one", kind, name, m.Name)
 	}
 	return nil
 }

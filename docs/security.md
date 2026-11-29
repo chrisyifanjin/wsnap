@@ -16,7 +16,7 @@ wsnap protects against these attacks from the agent container:
 | Read another workspace's snapshots | Each credential opens one workspace repository only. |
 | Delete history through the engine | Writing roles cannot delete snapshots (except engine scratch objects). Kopia snapshots are pinned until wsnap maintenance decides what to remove. Maintenance keeps a daily recovery point for 7 days by default, and request files are rate limited. See the S3 overwrite and Azure delete limits below. |
 | Get a credential at all | The agent container has no token for the broker's audience. |
-| Get Kubernetes API access to create Pods that ask for credentials | The webhook removes the API token that the ServiceAccount admission plugin mounted (it runs before webhooks, so setting `automountServiceAccountToken: false` there is too late). The broker refuses a Pod whose workload containers still mount one. |
+| Get Kubernetes API access to create Pods that ask for credentials | The webhook removes the default API token that the ServiceAccount admission plugin mounted (it runs before webhooks, so setting `automountServiceAccountToken: false` there is too late). The webhook and broker refuse workload-mounted projected service account tokens for any audience outside wsnap's broker audience; an explicit audience may also be accepted by the API server. |
 | Read the sidecar's memory or environment through `/proc` | Pods with a shared process namespace are refused. |
 | Lead the sidecar out of the volume with symlinks | File operations on the volume go through `os.Root`. |
 | Replace the sidecar's binaries | The sidecar's root filesystem is read-only. |

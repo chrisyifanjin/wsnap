@@ -49,8 +49,8 @@ type Config struct {
 	// certificate. Agents get it inline in WSNAP_CA_PEM. CAConfigMap wins
 	// when both are set.
 	CABundle func() []byte
-	// AllowAPIToken admits workload containers that mount an API server
-	// token (--allow-automounted-tokens).
+	// AllowAPIToken admits workload containers that mount projected service
+	// account tokens outside the broker's audience (--allow-automounted-tokens).
 	AllowAPIToken bool
 }
 

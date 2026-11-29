@@ -125,14 +125,25 @@ func TestOwnSidecarIsValidatedNotReplaced(t *testing.T) {
 	}
 }
 
-func TestOtherAudienceTokensAreAllowed(t *testing.T) {
-	p := labeledPod(func(p *corev1.Pod) {
-		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "vault", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
-			Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: "vault", Path: "t"}}}}}})
-		p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "vault", MountPath: "/v"})
-	})
-	if err := Mutate(p, cfg); err != nil {
-		t.Fatalf("a token for another audience was refused: %v", err)
+func TestOtherAudienceTokensNeedOptIn(t *testing.T) {
+	for _, audience := range []string{"vault", "https://kubernetes.default.svc.cluster.local"} {
+		t.Run(audience, func(t *testing.T) {
+			makePod := func() *corev1.Pod {
+				return labeledPod(func(p *corev1.Pod) {
+					p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "other-token", VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{
+						Sources: []corev1.VolumeProjection{{ServiceAccountToken: &corev1.ServiceAccountTokenProjection{Audience: audience, Path: "t"}}}}}})
+					p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "other-token", MountPath: "/v"})
+				})
+			}
+			if err := Mutate(makePod(), cfg); err == nil {
+				t.Fatal("admitted a workload with a projected service account token")
+			}
+			allowed := cfg
+			allowed.AllowAPIToken = true
+			if err := Mutate(makePod(), allowed); err != nil {
+				t.Fatalf("explicit token opt-in was refused: %v", err)
+			}
+		})
 	}
 }
 
@@ -193,7 +204,7 @@ func TestWorkloadCannotReachAgentSecretsOrTheAPI(t *testing.T) {
 		{"a token for another audience", func(p *corev1.Pod) {
 			p.Spec.Volumes = append(p.Spec.Volumes, vaultToken)
 			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "vault", MountPath: "/vault"})
-		}, true},
+		}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := labeledPod(tc.mutate)

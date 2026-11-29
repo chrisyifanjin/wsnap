@@ -31,6 +31,10 @@ func TestCheckWorkerIsolation(t *testing.T) {
 			p.Spec.EphemeralContainers = []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{
 				Name: "debug", VolumeMounts: []corev1.VolumeMount{{Name: "kube-api", MountPath: "/t"}}}}}
 		}), false, true},
+		{"explicit API audience token mounted", pod(func(p *corev1.Pod) {
+			p.Spec.Volumes = []corev1.Volume{token("api-audience", "https://kubernetes.default.svc.cluster.local")}
+			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "api-audience", MountPath: "/t"}}
+		}), false, true},
 		{"API token allowed by flag", pod(func(p *corev1.Pod) {
 			p.Spec.Volumes = []corev1.Volume{token("kube-api", "")}
 			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "kube-api", MountPath: "/t"}}
