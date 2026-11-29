@@ -18,6 +18,7 @@ wsnap protects against these attacks from the agent container:
 | Get a credential at all | The agent container has no token for the broker's audience. |
 | Get Kubernetes API access to create Pods that ask for credentials | The webhook removes the default API token that the ServiceAccount admission plugin mounted (it runs before webhooks, so setting `automountServiceAccountToken: false` there is too late). The webhook and broker refuse workload-mounted projected service account tokens for any audience outside wsnap's broker audience; an explicit audience may also be accepted by the API server. |
 | Read the sidecar's memory or environment through `/proc` | Pods with a shared process namespace are refused. |
+| Read the wsnap agent's token through node storage | Workload containers that mount a `hostPath` volume or run privileged are refused, including privileged ephemeral containers. |
 | Lead the sidecar out of the volume with symlinks | File operations on the volume go through `os.Root`. |
 | Replace the sidecar's binaries | The sidecar's root filesystem is read-only. |
 | Restore over the workspace, or roll it back | The restore role needs a control-plane request that the Pod claimed. |

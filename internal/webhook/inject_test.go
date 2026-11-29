@@ -102,6 +102,15 @@ func TestFailClosed(t *testing.T) {
 		"bad final timeout":    labeledPod(func(p *corev1.Pod) { p.Annotations = map[string]string{AnnotationFinalTimeout: "soon"} }),
 		"shared PID namespace": labeledPod(func(p *corev1.Pod) { p.Spec.ShareProcessNamespace = ptr.To(true) }),
 		"host PID namespace":   labeledPod(func(p *corev1.Pod) { p.Spec.HostPID = true }),
+		"hostPath volume": labeledPod(func(p *corev1.Pod) {
+			p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "node-pods", VolumeSource: corev1.VolumeSource{
+				HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/kubelet/pods"}}})
+			p.Spec.Containers[0].VolumeMounts = append(p.Spec.Containers[0].VolumeMounts,
+				corev1.VolumeMount{Name: "node-pods", MountPath: "/node-pods"})
+		}),
+		"privileged workload": labeledPod(func(p *corev1.Pod) {
+			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
+		}),
 	}
 	for name, p := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -122,6 +131,19 @@ func TestOwnSidecarIsValidatedNotReplaced(t *testing.T) {
 	}
 	if len(p.Spec.InitContainers) != 1 || p.Spec.InitContainers[0].Image != "my/agent" {
 		t.Errorf("own sidecar replaced: %+v", p.Spec.InitContainers)
+	}
+}
+
+func TestSidecarOnlyHostPathAllowed(t *testing.T) {
+	p := labeledPod(func(p *corev1.Pod) {
+		p.Annotations = map[string]string{AnnotationInject: "false"}
+		p.Spec.Volumes = append(p.Spec.Volumes, corev1.Volume{Name: "backend", VolumeSource: corev1.VolumeSource{
+			HostPath: &corev1.HostPathVolumeSource{Path: "/var/wsnap-backend"}}})
+		p.Spec.InitContainers = []corev1.Container{{Name: "wsnap", RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways),
+			StartupProbe: &corev1.Probe{}, VolumeMounts: []corev1.VolumeMount{{Name: "backend", MountPath: "/backend"}}}}
+	})
+	if err := Mutate(p, cfg); err != nil {
+		t.Fatalf("sidecar-only backend mount was refused: %v", err)
 	}
 }
 
@@ -166,6 +188,11 @@ func TestEphemeralContainersCannotReachTheSidecar(t *testing.T) {
 	}
 	if err := ValidateEphemeral(debug("agent", corev1.VolumeMount{Name: agentpod.TokenVolume, MountPath: "/t"}), "wsnap", false); err == nil {
 		t.Error("an ephemeral container may mount the wsnap token")
+	}
+	privileged := debug("agent")
+	privileged.Spec.EphemeralContainers[0].SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
+	if err := ValidateEphemeral(privileged, "wsnap", false); err == nil {
+		t.Error("a privileged ephemeral container may access the node")
 	}
 }
 

@@ -25,6 +25,14 @@ func TestCheckWorkerIsolation(t *testing.T) {
 	}{
 		{"clean", pod(func(*corev1.Pod) {}), false, false},
 		{"shared process namespace", pod(func(p *corev1.Pod) { p.Spec.ShareProcessNamespace = ptr.To(true) }), false, true},
+		{"hostPath volume", pod(func(p *corev1.Pod) {
+			p.Spec.Volumes = []corev1.Volume{{Name: "node-pods", VolumeSource: corev1.VolumeSource{
+				HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/kubelet/pods"}}}}
+			p.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "node-pods", MountPath: "/node-pods"}}
+		}), false, true},
+		{"privileged workload", pod(func(p *corev1.Pod) {
+			p.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
+		}), false, true},
 		{"wsnap token projected, even unmounted", pod(func(p *corev1.Pod) { p.Spec.Volumes = []corev1.Volume{token("w", "wsnap")} }), false, true},
 		{"API token mounted by an ephemeral container", pod(func(p *corev1.Pod) {
 			p.Spec.Volumes = []corev1.Volume{token("kube-api", "")}
