@@ -1325,6 +1325,9 @@ func TestJobPodMustRunTheJobTemplate(t *testing.T) {
 	probed.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"cat", "/t/token"}}}}
 	sidecarMesh := corev1.Container{Name: "mesh-proxy", Image: "mesh:1"}
 	stealer := corev1.Container{Name: "stealer", Image: "x", VolumeMounts: []corev1.VolumeMount{{Name: "wsnap-token", MountPath: "/t"}}}
+	hostVol := corev1.Volume{Name: "node-pods", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/var/lib/kubelet/pods"}}}
+	hostReader := corev1.Container{Name: "node-reader", Image: "x", VolumeMounts: []corev1.VolumeMount{{Name: hostVol.Name, MountPath: "/node-pods"}}}
+	privileged := corev1.Container{Name: "node-reader", Image: "x", SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}}
 	// Kopia keeps the storage credential in the state volume (reviewer #5).
 	stateThief := corev1.Container{Name: "thief", Image: "x", VolumeMounts: []corev1.VolumeMount{{Name: "wsnap-state", MountPath: "/s"}}}
 	for _, tc := range []struct {
@@ -1342,6 +1345,11 @@ func TestJobPodMustRunTheJobTemplate(t *testing.T) {
 		{"an exec probe on the agent", corev1.PodSpec{Containers: []corev1.Container{probed}, Volumes: vols}, false, 403},
 		{"an extra container reads the token", corev1.PodSpec{Containers: []corev1.Container{agent, stealer}, Volumes: vols}, false, 403},
 		{"an extra container reads the state volume", corev1.PodSpec{Containers: []corev1.Container{agent, stateThief}, Volumes: vols}, false, 403},
+		{"an extra container mounts node pod storage", corev1.PodSpec{Containers: []corev1.Container{agent, hostReader}, Volumes: append(slices.Clone(vols), hostVol)}, false, 403},
+		{"an extra init container mounts node pod storage", corev1.PodSpec{InitContainers: []corev1.Container{hostReader}, Containers: []corev1.Container{agent}, Volumes: append(slices.Clone(vols), hostVol)}, false, 403},
+		{"an extra container is privileged", corev1.PodSpec{Containers: []corev1.Container{agent, privileged}, Volumes: vols}, false, 403},
+		{"an extra init container is privileged", corev1.PodSpec{InitContainers: []corev1.Container{privileged}, Containers: []corev1.Container{agent}, Volumes: vols}, false, 403},
+		{"a privileged ephemeral container", corev1.PodSpec{Containers: []corev1.Container{agent}, EphemeralContainers: []corev1.EphemeralContainer{{EphemeralContainerCommon: corev1.EphemeralContainerCommon{Name: "node-reader", Image: "x", SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)}}}}, Volumes: vols}, false, 403},
 		{"shared process namespace", corev1.PodSpec{Containers: []corev1.Container{agent}, Volumes: vols, ShareProcessNamespace: ptr.To(true)}, false, 403},
 		{"the job finished", tmpl, true, 403},
 	} {
@@ -1363,6 +1371,15 @@ func TestJobPodMustRunTheJobTemplate(t *testing.T) {
 				t.Fatalf("status %d, want %d: %s", rec.Code, tc.want, rec.Body.String())
 			}
 		})
+	}
+	// The controller's filesystem backend deliberately mounts a hostPath in
+	// its trusted agent. Only additional containers must be barred from it.
+	trustedHostSpec := tmpl.DeepCopy()
+	trustedHostSpec.Volumes = append(trustedHostSpec.Volumes, hostVol)
+	trustedHostSpec.Containers[0].VolumeMounts = append(trustedHostSpec.Containers[0].VolumeMounts,
+		corev1.VolumeMount{Name: hostVol.Name, MountPath: "/backend"})
+	if err := sameAgentSpec(trustedHostSpec, trustedHostSpec, "wsnap"); err != nil {
+		t.Fatalf("trusted agent hostPath was refused: %v", err)
 	}
 }
 

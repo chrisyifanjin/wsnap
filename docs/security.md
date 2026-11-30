@@ -73,7 +73,8 @@ serves a Job Pod only when all of these are true:
    wsnap token is a template container, unchanged (image, command,
    arguments, environment, mounts, security context), and every template
    volume is unchanged. Containers that an admission webhook adds (a
-   service mesh proxy) are allowed if they cannot read the token.
+   service mesh proxy) are allowed if they cannot read the token or reach
+   node Pod storage through a `hostPath` mount or privileged access.
 
 In worker mode the workload Pod has no wsnap token at all, and the broker
 refuses it any credential. The worker Job is served only while its
