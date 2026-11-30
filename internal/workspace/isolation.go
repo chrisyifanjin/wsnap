@@ -29,7 +29,7 @@ func CheckIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) error 
 		return fmt.Errorf("shareProcessNamespace and hostPID let the workload read the sidecar's environment and files through /proc; turn them off")
 	}
 	sidecar := SidecarName(pod)
-	if err := checkHostAccess(pod, sidecar); err != nil {
+	if err := CheckHostAccess(pod, sidecar); err != nil {
 		return err
 	}
 	workspaceVolume := pod.Annotations[wsnapv1.AnnotationVolume]
@@ -77,7 +77,7 @@ func CheckWorkerIsolation(pod *corev1.Pod, audience string, allowAPIToken bool) 
 	if sharesProcesses(pod) {
 		return fmt.Errorf("shareProcessNamespace and hostPID are not allowed in worker mode")
 	}
-	if err := checkHostAccess(pod, ""); err != nil {
+	if err := CheckHostAccess(pod, ""); err != nil {
 		return err
 	}
 	wsnapTokens, otherTokens := tokenVolumes(pod, audience)
@@ -93,14 +93,16 @@ func sharesProcesses(pod *corev1.Pod) bool {
 	return ptr.Deref(pod.Spec.ShareProcessNamespace, false) || pod.Spec.HostPID
 }
 
-func checkHostAccess(pod *corev1.Pod, sidecar string) error {
+// CheckHostAccess refuses untrusted containers that can reach node storage.
+// The trusted container may mount a hostPath for the filesystem backend.
+func CheckHostAccess(pod *corev1.Pod, trustedContainer string) error {
 	hostPaths := map[string]bool{}
 	for _, v := range pod.Spec.Volumes {
 		if v.HostPath != nil {
 			hostPaths[v.Name] = true
 		}
 	}
-	if err := eachWorkloadMount(pod, sidecar, func(kind, name string, m corev1.VolumeMount) error {
+	if err := eachWorkloadMount(pod, trustedContainer, func(kind, name string, m corev1.VolumeMount) error {
 		if hostPaths[m.Name] {
 			return fmt.Errorf("%s %q mounts hostPath volume %q, which can expose the wsnap agent's token on the node", kind, name, m.Name)
 		}
@@ -110,7 +112,7 @@ func checkHostAccess(pod *corev1.Pod, sidecar string) error {
 	}
 	for _, list := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
 		for _, c := range list {
-			if c.Name != sidecar && c.SecurityContext != nil && ptr.Deref(c.SecurityContext.Privileged, false) {
+			if c.Name != trustedContainer && c.SecurityContext != nil && ptr.Deref(c.SecurityContext.Privileged, false) {
 				return fmt.Errorf("privileged workload container %q can access the node and the wsnap agent's token", c.Name)
 			}
 		}

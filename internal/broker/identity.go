@@ -276,6 +276,20 @@ func sameAgentSpec(pod, tmpl *corev1.PodSpec, audience string) error {
 	if ptr.Deref(pod.ShareProcessNamespace, false) || pod.HostPID {
 		return fmt.Errorf("shares a process namespace")
 	}
+	// The controller creates one agent container. Extra containers may be
+	// added by admission, but must not reach the agent token through the node.
+	trusted := ""
+	if len(tmpl.Containers) == 1 {
+		trusted = tmpl.Containers[0].Name
+	}
+	for _, c := range pod.InitContainers {
+		if c.Name == trusted {
+			return fmt.Errorf("init container %q uses the agent's name", c.Name)
+		}
+	}
+	if err := workspace.CheckHostAccess(&corev1.Pod{Spec: *pod}, trusted); err != nil {
+		return err
+	}
 	podVolumes := map[string]corev1.Volume{}
 	for _, v := range pod.Volumes {
 		podVolumes[v.Name] = v
