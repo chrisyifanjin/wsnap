@@ -15,6 +15,7 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -102,6 +103,17 @@ func ResolveVolume(ctx context.Context, r client.Reader, pod *corev1.Pod) (wsnap
 	}
 	if err != nil {
 		return ref, err
+	}
+	if ref.Kind == KindEphemeral {
+		// The generic ephemeral volume controller creates this claim for
+		// the Pod. A same-name PVC belonging to another Pod must never make
+		// wsnap protect or snapshot that PVC's PV.
+		owner := metav1.GetControllerOf(&pvc)
+		if pod.UID == "" || owner == nil || owner.APIVersion != "v1" || owner.Kind != "Pod" ||
+			owner.Name != pod.Name || owner.UID != pod.UID {
+			return ref, fmt.Errorf("%w: ephemeral claim %s/%s is not owned by pod %s (UID %s)",
+				ErrBadVolume, pod.Namespace, ref.ClaimName, pod.Name, pod.UID)
+		}
 	}
 	if !FilesystemVolumeMode(pvc.Spec.VolumeMode) {
 		return ref, fmt.Errorf("%w: workspace claim %s uses Block volume mode; wsnap requires a filesystem mount", ErrBadVolume, ref.ClaimName)

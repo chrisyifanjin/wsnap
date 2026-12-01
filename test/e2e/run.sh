@@ -593,6 +593,10 @@ EOF
 	fresh_workspace ws-eph
 	apply_pod eph-1 ws-eph restic-s3 ephemeral no >/dev/null
 	wait_for 180 "eph-1 ready" pod_ready eph-1
+	local pod_uid claim_owner_uid
+	pod_uid=$(kubectl -n "$NS" get pod eph-1 -o jsonpath='{.metadata.uid}')
+	claim_owner_uid=$(kubectl -n "$NS" get pvc eph-1-workspace -o jsonpath='{.metadata.ownerReferences[0].uid}')
+	[[ $claim_owner_uid == "$pod_uid" ]] || die "ephemeral claim is not owned by eph-1's UID"
 	write_file eph-1 /workspace/notes.txt rescued
 	local pv; pv=$(pv_of eph-1-workspace)
 	wait_for 60 "PV protected" pv_policy_is "$pv" Retain
