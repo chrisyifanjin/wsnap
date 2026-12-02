@@ -11,6 +11,7 @@
 #   singlewriter two Pods, one workspace       kopia  + S3 (STS)   second Pod waits, then restores the first's final
 #   requests   control-plane CRs and data-plane files: capture/restore in the Pod or by a Job, fork
 #   chaos      broker down, leader killed mid-rescue, storage outage, sidecar SIGKILL, crash + replacement race
+#   rescue_deletion  deleting a Workspace mid-rescue stops its mover and releases its protected PV
 #   tls        broker with an operator's certificate: sidecars and Jobs verify its CA; plain HTTP and an untrusted CA are refused
 #              (every other scenario runs over the TLS certificate that the broker manages itself)
 #   multinode  (needs 2+ workers) cross-node restore; the mover follows a node-local PV; drain takes a final snapshot
@@ -907,6 +908,39 @@ scenario_chaos() {
 	kubectl -n "$NS" delete pod race-2 --wait=true >/dev/null
 }
 
+rescue_job_exists() {
+	local name
+	name=$(kubectl -n "$NS" get jobs -l 'wsnap.dev/job=mover,wsnap.dev/job-workspace=ws-abandon' -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) && [[ -n $name ]]
+}
+
+scenario_rescue_deletion() {
+	log "rescue deletion: a deleted Workspace cannot strand its protected PV"
+	fresh_workspace ws-abandon
+	apply_pod abandon-1 ws-abandon restic-s3 ephemeral no >/dev/null
+	wait_for 180 "abandon-1 ready" pod_ready abandon-1
+	write_file abandon-1 /workspace/last.txt abandoned
+	local pv claim job
+	pv=$(pv_of abandon-1-workspace)
+	wait_for 60 "PV protected" pv_policy_is "$pv" Retain
+	# Keep the mover running long enough to delete the Workspace during
+	# rescue, without relying on a timing race with a successful snapshot.
+	kubectl -n storage scale deploy/minio --replicas=0 >/dev/null
+	wait_for 90 "minio down" no_pods storage app=minio
+	crash_pod abandon-1
+	wait_for 120 "mover Job started" rescue_job_exists
+	job=$(kubectl -n "$NS" get jobs -l 'wsnap.dev/job=mover,wsnap.dev/job-workspace=ws-abandon' -o jsonpath='{.items[0].metadata.name}')
+	claim=$(kubectl get pv "$pv" -o jsonpath='{.spec.claimRef.name}')
+	[[ $claim == wsnap-rescue-* ]] || die "PV $pv did not bind to a rescue claim"
+	[[ -n $(kubectl get pv "$pv" -o jsonpath='{.spec.claimRef.uid}') ]] || die "PV $pv did not bind to a rescue claim UID"
+	kubectl -n "$NS" delete workspace ws-abandon --wait=true >/dev/null
+	wait_for 180 "mover Job removed" not_found -n "$NS" job "$job"
+	wait_for 120 "rescue claim removed" pvc_gone "$claim"
+	wait_for 120 "protected PV reclaimed" pv_gone "$pv"
+	kubectl -n storage scale deploy/minio --replicas=1 >/dev/null
+	kubectl -n storage rollout status deploy/minio --timeout=180s >/dev/null
+	pass "deleting a Workspace stopped its mover, removed the bound rescue claim, and reclaimed its PV"
+}
+
 broker_tls() { # on|off
 	local args
 	if [[ $1 == on ]]; then
@@ -1302,7 +1336,7 @@ group() {
 	case $1 in
 	controlplane) echo webhook gateway tls multinode ;;
 	volumes) echo storage_policy workspace_identity pvc ephemeral sandbox emptydir singlewriter requests ;;
-	failures) echo chaos ;;
+	failures) echo chaos rescue_deletion ;;
 	worker) echo worker ;;
 	runtimes) echo runtimes ;;
 	kata) echo kata ;;
