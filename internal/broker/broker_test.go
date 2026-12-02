@@ -1850,3 +1850,40 @@ func TestWorkerFinalMarkUsesTheRegisteredWorkload(t *testing.T) {
 		t.Fatalf("final pod = %q, want the registered workload app-uid", got)
 	}
 }
+
+// A worker can finish reporting after its workload and original PV are
+// deleted. A replacement PV with the same name is not the volume it saved.
+func TestWorkerFinalDoesNotMarkReplacementPV(t *testing.T) {
+	ctx := context.Background()
+	e, app := workerEnv(t)
+	if rec, _ := e.call(t, "/v1/credentials", "token-worker-pod", protocol.CredentialsRequest{Role: protocol.RoleSnapshot}); rec.Code != http.StatusOK {
+		t.Fatalf("worker snapshot: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := e.client.Delete(ctx, app); err != nil {
+		t.Fatal(err)
+	}
+	var old corev1.PersistentVolume
+	if err := e.client.Get(ctx, types.NamespacedName{Name: "pv-app"}, &old); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.client.Delete(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+	replacement := old.DeepCopy()
+	replacement.ResourceVersion, replacement.UID = "", "replacement-pv-uid"
+	if err := e.client.Create(ctx, replacement); err != nil {
+		t.Fatal(err)
+	}
+	rec, _ := e.call(t, "/v1/report", "token-worker-pod", protocol.Report{Role: protocol.RoleSnapshot, Operation: protocol.OpSnapshot,
+		SnapshotID: "old-volume-final", Final: true, EndTime: time.Now()})
+	if rec.Code == http.StatusNoContent {
+		t.Fatalf("old worker report marked replacement PV: %s", rec.Body.String())
+	}
+	var got corev1.PersistentVolume
+	if err := e.client.Get(ctx, types.NamespacedName{Name: "pv-app"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Annotations[workspace.AnnotationFinalPod] != "" {
+		t.Fatalf("replacement PV marked final by old worker: %q", got.Annotations[workspace.AnnotationFinalPod])
+	}
+}

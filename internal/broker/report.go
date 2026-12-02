@@ -3,6 +3,7 @@ package broker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -10,7 +11,6 @@ import (
 	wsnapv1 "github.com/chrisyifanjin/wsnap/api/v1alpha1"
 	"github.com/chrisyifanjin/wsnap/internal/protocol"
 	"github.com/chrisyifanjin/wsnap/internal/workspace"
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/util/retry"
@@ -84,7 +84,7 @@ func (s *Server) report(r *http.Request) error {
 		if c.job != wsnapv1.JobMover || rep.Operation != protocol.OpSnapshot {
 			return fail(http.StatusBadRequest, "only a mover reports a volume without data")
 		}
-		if err := s.markFinal(ctx, c, c.jobObj.Annotations[wsnapv1.AnnotationVolumeName]); err != nil {
+		if err := s.markFinal(ctx, c, c.jobObj.Annotations[wsnapv1.AnnotationVolumeName], c.jobObj.Annotations[workspace.AnnotationPVUID]); err != nil {
 			return err
 		}
 		return s.completeRequest(ctx, c, rep.Request, false, "", "", rep.Error)
@@ -116,19 +116,22 @@ func (s *Server) report(r *http.Request) error {
 // snapshotRecord describes a reported snapshot: who took it, of which
 // volume, and in which writer epoch (a sidecar's epoch is filled in from
 // Workspace status, in the same read as the write).
-func (s *Server) snapshotRecord(ctx context.Context, c *caller, rep protocol.Report, podRef *wsnapv1.PodRef) (wsnapv1.SnapshotRecord, error) {
+func (s *Server) snapshotRecord(ctx context.Context, c *caller, rep protocol.Report, podRef *wsnapv1.PodRef) (wsnapv1.SnapshotRecord, string, error) {
 	rec := wsnapv1.SnapshotRecord{ID: rep.SnapshotID, Time: metav1.NewTime(rep.EndTime), Pod: podRef, Final: rep.Final, Executor: wsnapv1.ExecutorSidecar}
+	var volumeUID string
 	switch c.job {
 	case wsnapv1.JobWorker:
 		if c.workerEpoch == 0 {
-			return rec, fail(http.StatusConflict, "worker epoch has not been recorded")
+			return rec, "", fail(http.StatusConflict, "worker epoch has not been recorded")
 		}
 		rec.Executor = wsnapv1.ExecutorWorker
 		rec.VolumeName = c.jobObj.Annotations[wsnapv1.AnnotationVolumeName]
 		rec.Epoch = c.workerEpoch
+		volumeUID = c.workerRef.VolumeUID
 	case wsnapv1.JobMover, wsnapv1.JobRestorer:
 		rec.Executor = wsnapv1.ExecutorMover
 		rec.VolumeName = c.jobObj.Annotations[wsnapv1.AnnotationVolumeName]
+		volumeUID = c.jobObj.Annotations[workspace.AnnotationPVUID]
 		// The Job snapshots the volume's data, whose epoch the controller
 		// recorded from the PV when it created the Job.
 		rec.Epoch = workspace.Epoch(c.jobObj.Annotations)
@@ -137,15 +140,16 @@ func (s *Server) snapshotRecord(ctx context.Context, c *caller, rep protocol.Rep
 		// already describe another Pod.
 		ref, err := workspace.ResolveVolume(ctx, s.Reader, c.pod)
 		if err != nil {
-			return rec, volumeError(err)
+			return rec, "", volumeError(err)
 		}
 		rec.VolumeName = ref.VolumeName
+		volumeUID = ref.VolumeUID
 	}
-	return rec, nil
+	return rec, volumeUID, nil
 }
 
 func (s *Server) recordSnapshot(ctx context.Context, c *caller, rep protocol.Report, podRef *wsnapv1.PodRef) error {
-	rec, err := s.snapshotRecord(ctx, c, rep, podRef)
+	rec, volumeUID, err := s.snapshotRecord(ctx, c, rep, podRef)
 	if err != nil {
 		return err
 	}
@@ -174,7 +178,7 @@ func (s *Server) recordSnapshot(ctx context.Context, c *caller, rep protocol.Rep
 			"snapshot", rep.SnapshotID, "epoch", rec.Epoch)
 	}
 	if rep.Final {
-		if err := s.markFinal(ctx, c, rec.VolumeName); err != nil {
+		if err := s.markFinal(ctx, c, rec.VolumeName, volumeUID); err != nil {
 			return err
 		}
 	}
@@ -232,16 +236,9 @@ func operationMatchesRole(op protocol.Operation, role protocol.Role) bool {
 // markFinal records on the PV that its latest writer's data is in a
 // snapshot. A sidecar covers only its own writes; a mover covers whatever
 // the volume held, so it inherits the PV's writer.
-func (s *Server) markFinal(ctx context.Context, c *caller, volumeName string) error {
+func (s *Server) markFinal(ctx context.Context, c *caller, volumeName, volumeUID string) error {
 	if volumeName == "" {
 		return nil
-	}
-	var pv corev1.PersistentVolume
-	if err := s.Reader.Get(ctx, client.ObjectKey{Name: volumeName}, &pv); err != nil {
-		return client.IgnoreNotFound(err)
-	}
-	if ref := pv.Annotations[wsnapv1.AnnotationWorkspaceRef]; ref != c.id.Namespace+"/"+c.id.Name {
-		return fail(http.StatusForbidden, "volume %s does not belong to workspace %s", volumeName, c.id.Name)
 	}
 	uid := string(c.pod.UID)
 	if c.job != "" {
@@ -255,5 +252,10 @@ func (s *Server) markFinal(ctx context.Context, c *caller, volumeName string) er
 			uid = workspace.FinalByMover
 		}
 	}
-	return workspace.MarkPV(ctx, s.Client, s.Reader, volumeName, workspace.AnnotationFinalPod, uid)
+	err := workspace.MarkPV(ctx, s.Client, s.Reader, volumeName, volumeUID, c.id.Namespace+"/"+c.id.Name,
+		workspace.AnnotationFinalPod, uid)
+	if errors.Is(err, workspace.ErrBadVolume) {
+		return fail(http.StatusForbidden, "%v", err)
+	}
+	return err
 }

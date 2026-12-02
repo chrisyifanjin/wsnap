@@ -77,10 +77,12 @@ serves a Job Pod only when all of these are true:
    node Pod storage through a `hostPath` mount or privileged access.
 
 In worker mode the workload Pod has no wsnap token at all, and the broker
-refuses it any credential. The worker Job is served only while its
-workload Pod (name and UID), node, and PVC/PV UIDs match the record in
-Workspace status, and its final mark names the registered workload, not
-an editable Job annotation. The gate container in the workload Pod has no
+refuses it any credential. While the workload Pod exists, the worker Job
+is served only when its workload Pod (name and UID), node, and PVC/PV UIDs
+match the record in Workspace status. The worker can finish a final
+snapshot after the workload stops. Its final mark names the registered
+workload, not an editable Job annotation, and applies only to the recorded
+PV UID, never to a replacement with the same name. The gate container has no
 credential; it only reads a marker file, through `os.Root`, and accepts it
 only if the worker refreshed it in the last 20 s. The worker writes the
 marker through `os.Root` too.
