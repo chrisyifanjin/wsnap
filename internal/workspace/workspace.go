@@ -306,33 +306,30 @@ const (
 // opposed to an API error while resolving it.
 var ErrBadVolume = errors.New("unusable workspace volume")
 
-// MarkPV sets one bookkeeping annotation on the PV.
-func MarkPV(ctx context.Context, c client.Client, r client.Reader, volumeName, key, value string) error {
-	return MarkPVAll(ctx, c, r, volumeName, map[string]string{key: value})
-}
-
-// MarkPVAll sets several bookkeeping annotations on the PV in one patch.
-func MarkPVAll(ctx context.Context, c client.Client, r client.Reader, volumeName string, marks map[string]string) error {
+// MarkPV sets a bookkeeping annotation only on the exact PV whose data was
+// saved. A Job can outlive its workload and the PV name can be reused.
+func MarkPV(ctx context.Context, c client.Client, r client.Reader, volumeName, volumeUID, workspaceRef, key, value string) error {
 	if volumeName == "" {
 		return nil
+	}
+	if volumeUID == "" {
+		return fmt.Errorf("%w: volume %s has no recorded UID", ErrBadVolume, volumeName)
 	}
 	var pv corev1.PersistentVolume
 	if err := r.Get(ctx, client.ObjectKey{Name: volumeName}, &pv); err != nil {
 		return client.IgnoreNotFound(err)
 	}
-	patch := client.MergeFrom(pv.DeepCopy())
-	changed := false
-	for k, v := range marks {
-		if pv.Annotations[k] != v {
-			if pv.Annotations == nil {
-				pv.Annotations = map[string]string{}
-			}
-			pv.Annotations[k], changed = v, true
-		}
+	if string(pv.UID) != volumeUID || pv.Annotations[wsnapv1.AnnotationWorkspaceRef] != workspaceRef {
+		return fmt.Errorf("%w: volume %s changed identity or workspace before its final mark", ErrBadVolume, volumeName)
 	}
-	if !changed {
+	if pv.Annotations[key] == value {
 		return nil
 	}
+	patch := client.MergeFromWithOptions(pv.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	if pv.Annotations == nil {
+		pv.Annotations = map[string]string{}
+	}
+	pv.Annotations[key] = value
 	return c.Patch(ctx, &pv, patch)
 }
 
