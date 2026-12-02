@@ -273,6 +273,15 @@ func sameVolumeMode(a, b *corev1.PersistentVolumeMode) bool {
 }
 
 func (r *PVReconciler) checkRescue(ctx context.Context, pv *corev1.PersistentVolume, ns, name string, retry bool) (ctrl.Result, error) {
+	// A Workspace can be deleted while its mover runs. Its data is no
+	// longer retained by wsnap, but the Job must stop before the rescue
+	// claim is removed and the original reclaim policy is restored.
+	var ws wsnapv1.Workspace
+	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &ws); apierrors.IsNotFound(err) {
+		return r.abandonRescue(ctx, pv, ns)
+	} else if err != nil {
+		return ctrl.Result{}, err
+	}
 	var job batchv1.Job
 	// Read live: the cache may not have the Job this reconciler created a
 	// moment ago, and a stale "not found" must never undo the rescue.
@@ -280,10 +289,6 @@ func (r *PVReconciler) checkRescue(ctx context.Context, pv *corev1.PersistentVol
 	if apierrors.IsNotFound(err) {
 		// Never created (a failed create) or deleted early: create it again.
 		// Every step of startRescue is idempotent.
-		var ws wsnapv1.Workspace
-		if err := r.Get(ctx, types.NamespacedName{Namespace: ns, Name: name}, &ws); err != nil {
-			return ctrl.Result{}, client.IgnoreNotFound(err)
-		}
 		return ctrl.Result{RequeueAfter: 10 * time.Second}, r.startRescue(ctx, pv, &ws)
 	}
 	if err != nil {
@@ -339,6 +344,50 @@ func (r *PVReconciler) checkRescue(ctx context.Context, pv *corev1.PersistentVol
 			r.Recorder.Eventf(pv, nil, corev1.EventTypeWarning, "wsnapv1.RescueFailed", "Rescue", "mover job %s/%s failed; keeping the volume", ns, job.Name)
 			return ctrl.Result{}, r.setRescue(ctx, pv, wsnapv1.RescueFailed)
 		}
+	}
+	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+}
+
+// abandonRescue is the cleanup path for a Workspace deleted mid-rescue.
+// It keeps the PV protected until the mover is gone and deletes only the
+// claim whose UID the PV reserved. Missing or changed identities keep data
+// for an operator instead of reclaiming an unrelated volume.
+func (r *PVReconciler) abandonRescue(ctx context.Context, pv *corev1.PersistentVolume, namespace string) (ctrl.Result, error) {
+	var cur corev1.PersistentVolume
+	if err := r.Reader.Get(ctx, types.NamespacedName{Name: pv.Name}, &cur); err != nil {
+		return ctrl.Result{}, err
+	}
+	if cur.UID != pv.UID || cur.Annotations[wsnapv1.AnnotationWorkspaceRef] != pv.Annotations[wsnapv1.AnnotationWorkspaceRef] ||
+		cur.Spec.ClaimRef == nil || cur.Spec.ClaimRef.Namespace != namespace ||
+		cur.Spec.ClaimRef.Name != rescueClaimName(pv.Name) || cur.Spec.ClaimRef.UID == "" {
+		return ctrl.Result{}, fmt.Errorf("volume %s has no stable rescue binding after Workspace deletion; keeping it", pv.Name)
+	}
+	var job batchv1.Job
+	err := r.Reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: moverJobName(pv.Name)}, &job)
+	if err == nil {
+		if job.Labels[wsnapv1.LabelManagedBy] != wsnapv1.ManagedByValue || job.Labels[wsnapv1.LabelJob] != wsnapv1.JobMover ||
+			job.Annotations[workspace.AnnotationPVUID] != string(cur.UID) ||
+			job.Annotations[workspace.AnnotationClaimUID] != string(cur.Spec.ClaimRef.UID) {
+			return ctrl.Result{}, fmt.Errorf("mover job %s/%s does not match volume %s after Workspace deletion; keeping it",
+				namespace, job.Name, pv.Name)
+		}
+		if job.DeletionTimestamp == nil {
+			fg := metav1.DeletePropagationForeground
+			if err := r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &fg,
+				Preconditions: &metav1.Preconditions{UID: &job.UID}}); client.IgnoreNotFound(err) != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+	}
+	if !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+	if err := r.deleteRescueClaim(ctx, &cur, namespace); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.setRescue(ctx, &cur, wsnapv1.RescueDone); err != nil {
+		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 }

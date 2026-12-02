@@ -322,6 +322,91 @@ func TestReleasedWithoutFinalSnapshotIsRescued(t *testing.T) {
 	}
 }
 
+func TestDeletedWorkspaceCleansUpRunningRescue(t *testing.T) {
+	for _, withJob := range []bool{false, true} {
+		t.Run(fmt.Sprintf("job=%t", withJob), func(t *testing.T) {
+			pv := releasedPV(map[string]string{wsnapv1.AnnotationRescue: wsnapv1.RescueRunning})
+			pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: testNS, Name: rescueClaimName(pv.Name), UID: "rescue-uid"}
+			pv.Status.Phase = corev1.VolumeBound
+			objs := []client.Object{pv, rescueClaimFixture(pv, "rescue-uid")}
+			if withJob {
+				objs = append(objs, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+					Namespace: testNS, Name: moverJobName(pv.Name), UID: "job-uid",
+					Labels:      map[string]string{wsnapv1.LabelManagedBy: wsnapv1.ManagedByValue, wsnapv1.LabelJob: wsnapv1.JobMover},
+					Annotations: map[string]string{workspace.AnnotationPVUID: string(pv.UID), workspace.AnnotationClaimUID: "rescue-uid"},
+				}})
+			}
+			r, c := newPVReconciler(t, objs...) // no Workspace: it was deleted during rescue
+			reconcilePV(t, r)
+			if withJob {
+				var job batchv1.Job
+				if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: moverJobName(pv.Name)}, &job); !apierrors.IsNotFound(err) {
+					t.Fatalf("mover Job still exists after Workspace deletion: %v", err)
+				}
+				var claim corev1.PersistentVolumeClaim
+				if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: rescueClaimName(pv.Name)}, &claim); err != nil {
+					t.Fatalf("rescue claim deleted before mover Job stopped: %v", err)
+				}
+				reconcilePV(t, r)
+			}
+			var claim corev1.PersistentVolumeClaim
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: rescueClaimName(pv.Name)}, &claim); !apierrors.IsNotFound(err) {
+				t.Fatalf("rescue claim remains after Job stopped: %v", err)
+			}
+			got := getPV(t, c)
+			if got.Annotations[wsnapv1.AnnotationRescue] != wsnapv1.RescueDone || got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+				t.Fatalf("rescue cleanup changed PV before claim release: %+v", got)
+			}
+			got.Status.Phase = corev1.VolumeReleased
+			if err := c.Status().Update(context.Background(), got); err != nil {
+				t.Fatal(err)
+			}
+			reconcilePV(t, r)
+			if got := getPV(t, c); got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+				t.Fatalf("PV policy after Workspace deletion = %s, want Delete", got.Spec.PersistentVolumeReclaimPolicy)
+			}
+		})
+	}
+}
+
+func TestDeletedWorkspaceKeepsChangedRescueIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		job  bool
+	}{
+		{name: "replacement claim"},
+		{name: "unrelated same-name Job", job: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pv := releasedPV(map[string]string{wsnapv1.AnnotationRescue: wsnapv1.RescueRunning})
+			pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: testNS, Name: rescueClaimName(pv.Name), UID: "rescue-uid"}
+			pv.Status.Phase = corev1.VolumeBound
+			claim := rescueClaimFixture(pv, "rescue-uid")
+			objs := []client.Object{pv, claim}
+			if tc.job {
+				objs = append(objs, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+					Namespace: testNS, Name: moverJobName(pv.Name), UID: "other-job",
+					Annotations: map[string]string{workspace.AnnotationPVUID: "other-pv", workspace.AnnotationClaimUID: "rescue-uid"},
+				}})
+			} else {
+				claim.UID = "replacement-uid"
+			}
+			r, c := newPVReconciler(t, objs...)
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: pv.Name}}); err == nil {
+				t.Fatal("changed rescue identity should require operator attention")
+			}
+			got := getPV(t, c)
+			if got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain || got.Annotations[wsnapv1.AnnotationRescue] != wsnapv1.RescueRunning {
+				t.Fatalf("changed rescue identity lost protection: %+v", got)
+			}
+			var still corev1.PersistentVolumeClaim
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: claim.Name}, &still); err != nil {
+				t.Fatalf("changed rescue claim was deleted: %v", err)
+			}
+		})
+	}
+}
+
 func TestRescueRefusesPreexistingSameNameClaim(t *testing.T) {
 	pv := releasedPV(map[string]string{workspace.AnnotationWriterPod: "u2"})
 	// A namespace user made the exact claim wsnap would make. Matching
