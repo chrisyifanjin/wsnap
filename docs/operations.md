@@ -99,6 +99,9 @@ Before enabling it on an existing namespace, check all of its PVCs and
 workload templates for a class mismatch and any pre-existing
 `wsnap-rescue-` claims.
 
+For a generic ephemeral volume, wsnap also checks that Kubernetes' PVC is
+controlled by the current Pod UID before it protects the PV; a same-name
+claim left by another Pod is not a workspace volume.
 wsnap records the PVC and PV UIDs in `Workspace.status.volume`. On an
 upgrade, an idle workspace whose status lacks these fields cannot start an
 idle request Job: start a Pod on the existing claim first so wsnap can

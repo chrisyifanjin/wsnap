@@ -74,6 +74,48 @@ func TestResolveVolumeRequiresClaimAndPVIdentity(t *testing.T) {
 	}
 }
 
+func TestResolveVolumeRequiresEphemeralClaimOwner(t *testing.T) {
+	ctx := context.Background()
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "team-a", Name: "agent", UID: "pod-1"},
+		Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "workspace", VolumeSource: corev1.VolumeSource{
+			Ephemeral: &corev1.EphemeralVolumeSource{VolumeClaimTemplate: &corev1.PersistentVolumeClaimTemplate{}}}}}}}
+	controller := true
+	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: pod.Namespace, Name: "agent-workspace", UID: "claim-1",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "v1", Kind: "Pod", Name: pod.Name, UID: pod.UID, Controller: &controller}}},
+		Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-1"}}
+	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-1", UID: "volume-1"},
+		Spec: corev1.PersistentVolumeSpec{ClaimRef: &corev1.ObjectReference{Namespace: pod.Namespace, Name: claim.Name, UID: claim.UID}}}
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		edit    func(*corev1.PersistentVolumeClaim)
+		wantErr bool
+	}{
+		{"matching Pod UID", func(*corev1.PersistentVolumeClaim) {}, false},
+		{"no owner", func(c *corev1.PersistentVolumeClaim) { c.OwnerReferences = nil }, true},
+		{"earlier Pod UID", func(c *corev1.PersistentVolumeClaim) { c.OwnerReferences[0].UID = "pod-older" }, true},
+		{"another Pod name", func(c *corev1.PersistentVolumeClaim) { c.OwnerReferences[0].Name = "other" }, true},
+		{"non-controller owner", func(c *corev1.PersistentVolumeClaim) { c.OwnerReferences[0].Controller = nil }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := claim.DeepCopy()
+			tc.edit(c)
+			r := fake.NewClientBuilder().WithScheme(scheme).WithObjects(c, pv).Build()
+			ref, err := ResolveVolume(ctx, r, pod)
+			if tc.wantErr {
+				if !errors.Is(err, ErrBadVolume) {
+					t.Fatalf("resolved %+v with error %v; want ErrBadVolume", ref, err)
+				}
+			} else if err != nil || ref.ClaimUID != string(claim.UID) || ref.VolumeUID != string(pv.UID) {
+				t.Fatalf("resolved %+v with error %v; want owned PVC and PV identity", ref, err)
+			}
+		})
+	}
+}
+
 func TestProtectRestoresRetainIfPolicyChanged(t *testing.T) {
 	ctx := context.Background()
 	scheme := runtime.NewScheme()
