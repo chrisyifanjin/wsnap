@@ -63,8 +63,18 @@ func (s *Server) report(r *http.Request) error {
 	if !operationMatchesRole(rep.Operation, rep.Role) {
 		return fail(http.StatusBadRequest, "operation %q cannot be reported with role %q", rep.Operation, rep.Role)
 	}
-	if err := c.allowed(rep.Role); err != nil && rep.Role != protocol.RoleRestore && !(c.job == wsnapv1.JobRestorer && rep.Role == protocol.RoleMover) {
-		// A restore report arrives after the workload may have started.
+	// Validate before writing Workspace status or a final PV mark. An old
+	// request Job can still report while Kubernetes removes it after its
+	// request was deleted and recreated under the same name.
+	if rep.Request != "" && c.job != "" && c.job != wsnapv1.JobWorker {
+		if err := s.currentJobRequest(ctx, c, rep.Request, rep.Operation == protocol.OpRestore); err != nil {
+			return err
+		}
+	}
+	if err := c.allowed(rep.Role); err != nil && !(rep.Role == protocol.RoleRestore &&
+		(c.job == "" || c.job == wsnapv1.JobWorker)) {
+		// A sidecar or worker restore report may arrive after the workload
+		// starts. Other Job kinds cannot report a role they could not use.
 		return err
 	}
 	podRef := &wsnapv1.PodRef{Name: c.pod.Name, UID: string(c.pod.UID)}

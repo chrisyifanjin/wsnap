@@ -12,6 +12,7 @@
 #   requests   control-plane CRs and data-plane files: capture/restore in the Pod or by a Job, fork
 #   chaos      broker down, leader killed mid-rescue, storage outage, sidecar SIGKILL, crash + replacement race
 #   rescue_deletion  deleting a Workspace mid-rescue stops its mover and releases its protected PV
+#   request_deletion deleting a request stops its idle mover Job and releases the PVC
 #   tls        broker with an operator's certificate: sidecars and Jobs verify its CA; plain HTTP and an untrusted CA are refused
 #              (every other scenario runs over the TLS certificate that the broker manages itself)
 #   multinode  (needs 2+ workers) cross-node restore; the mover follows a node-local PV; drain takes a final snapshot
@@ -941,6 +942,46 @@ scenario_rescue_deletion() {
 	pass "deleting a Workspace stopped its mover, removed the bound rescue claim, and reclaimed its PV"
 }
 
+request_job_exists() {
+	local name
+	name=$(kubectl -n "$NS" get jobs -l 'wsnap.dev/job=mover,wsnap.dev/job-workspace=ws-req-life' -o jsonpath='{.items[0].metadata.name}' 2>/dev/null) && [[ -n $name ]]
+}
+
+scenario_request_deletion() {
+	log "request deletion: an idle mover stops when its request is deleted"
+	kubectl -n "$NS" delete wssnap life-cancel --ignore-not-found --wait=true >/dev/null
+	kubectl -n "$NS" delete jobs -l 'wsnap.dev/job=mover,wsnap.dev/job-workspace=ws-req-life' --ignore-not-found --wait=true >/dev/null
+	wait_for 60 "old request Job Pods removed" no_pods "$NS" 'wsnap.dev/job-workspace=ws-req-life,wsnap.dev/job=mover'
+	kubectl -n "$NS" delete pod life-1 --ignore-not-found --wait=true >/dev/null
+	kubectl -n "$NS" delete pvc life-a --ignore-not-found --wait=true >/dev/null
+	fresh_workspace ws-req-life
+	apply_pvc life-a >/dev/null
+	apply_pod life-1 ws-req-life restic-s3 pvc:life-a yes >/dev/null
+	wait_for 180 "life-1 ready" pod_ready life-1
+	write_file life-1 /workspace/last.txt saved
+	local pv job req_uid owner_uid
+	pv=$(pv_of life-a)
+	kubectl -n "$NS" delete pod life-1 --wait=true >/dev/null
+	kubectl -n storage scale deploy/minio --replicas=0 >/dev/null
+	wait_for 90 "minio down" no_pods storage app=minio
+	apply_request wssnap life-cancel ws-req-life >/dev/null
+	wait_for 120 "request mover Job started" request_job_exists
+	job=$(kubectl -n "$NS" get jobs -l 'wsnap.dev/job=mover,wsnap.dev/job-workspace=ws-req-life' -o jsonpath='{.items[0].metadata.name}')
+	req_uid=$(kubectl -n "$NS" get wssnap life-cancel -o jsonpath='{.metadata.uid}')
+	owner_uid=$(kubectl -n "$NS" get job "$job" -o jsonpath='{.metadata.ownerReferences[0].uid}')
+	[[ $owner_uid == "$req_uid" ]] || die "request Job $job is not owned by request UID $req_uid"
+	kubectl -n "$NS" delete wssnap life-cancel --wait=true >/dev/null
+	wait_for 120 "deleted request's Job removed" not_found -n "$NS" job "$job"
+	wait_for 120 "deleted request's Pod removed" no_pods "$NS" 'wsnap.dev/job-workspace=ws-req-life,wsnap.dev/job=mover'
+	kubectl -n storage scale deploy/minio --replicas=1 >/dev/null
+	kubectl -n storage rollout status deploy/minio --timeout=180s >/dev/null
+	kubectl -n "$NS" delete pvc life-a --wait=false >/dev/null
+	wait_for 120 "request PVC removed" pvc_gone life-a
+	wait_for 120 "request PV reclaimed" pv_gone "$pv"
+	kubectl -n "$NS" delete workspace ws-req-life --wait=true >/dev/null
+	pass "deleting the request removed its mover and Pod before the PVC was removed"
+}
+
 broker_tls() { # on|off
 	local args
 	if [[ $1 == on ]]; then
@@ -1336,7 +1377,7 @@ group() {
 	case $1 in
 	controlplane) echo webhook gateway tls multinode ;;
 	volumes) echo storage_policy workspace_identity pvc ephemeral sandbox emptydir singlewriter requests ;;
-	failures) echo chaos rescue_deletion ;;
+	failures) echo chaos rescue_deletion request_deletion ;;
 	worker) echo worker ;;
 	runtimes) echo runtimes ;;
 	kata) echo kata ;;

@@ -35,7 +35,8 @@ func (s *Server) claimedRestore(ctx context.Context, c *caller, name string) (*w
 			return nil, fail(http.StatusForbidden, "restore request %s is claimed by another pod", name)
 		}
 	case wsnapv1.JobRestorer:
-		if c.jobObj.Annotations[wsnapv1.AnnotationRequest] != name {
+		if r.UID == "" || c.jobObj.Annotations[wsnapv1.AnnotationRequest] != name ||
+			c.jobObj.Name != workspace.RequestJobName(true, r.Namespace, r.Name, string(r.UID)) {
 			return nil, fail(http.StatusForbidden, "job %s does not serve restore request %s", c.jobObj.Name, name)
 		}
 	case wsnapv1.JobWorker:
@@ -60,6 +61,24 @@ func (s *Server) requestObject(ctx context.Context, ns, name string, restore boo
 	return &r, &r.Status, r.Spec.WorkspaceName, err
 }
 
+// currentJobRequest checks the immutable Job name against the current
+// request UID. A deleted request can be recreated under the same name while
+// its old Job is still shutting down; that Job must not serve the new one.
+func (s *Server) currentJobRequest(ctx context.Context, c *caller, name string, restore bool) error {
+	obj, _, wsName, err := s.requestObject(ctx, c.id.Namespace, name, restore)
+	if apierrors.IsNotFound(err) {
+		return fail(http.StatusForbidden, "request %s no longer exists", name)
+	}
+	if err != nil {
+		return upstream(err, "request %s", name)
+	}
+	if obj.GetUID() == "" || wsName != c.id.Name || c.jobObj.Annotations[wsnapv1.AnnotationRequest] != name ||
+		c.jobObj.Name != workspace.RequestJobName(restore, obj.GetNamespace(), obj.GetName(), string(obj.GetUID())) {
+		return fail(http.StatusForbidden, "job %s does not serve request %s", c.jobObj.Name, name)
+	}
+	return nil
+}
+
 // completeRequest records the outcome of a WorkspaceSnapshot (restore
 // false) or WorkspaceRestore (restore true). The request must belong to the
 // caller's workspace; terminal outcomes are never rewritten.
@@ -80,7 +99,9 @@ func (s *Server) completeRequest(ctx context.Context, c *caller, name string, re
 			return fail(http.StatusForbidden, "request %s was not claimed by pod %s", name, c.pod.Name)
 		case c.job == wsnapv1.JobWorker && st.ClaimedBy != string(c.pod.UID):
 			return fail(http.StatusForbidden, "request %s was not claimed by worker %s", name, c.pod.Name)
-		case c.job != "" && c.job != wsnapv1.JobWorker && c.jobObj.Annotations[wsnapv1.AnnotationRequest] != name:
+		case c.job != "" && c.job != wsnapv1.JobWorker &&
+			(obj.GetUID() == "" || c.jobObj.Annotations[wsnapv1.AnnotationRequest] != name ||
+				c.jobObj.Name != workspace.RequestJobName(restore, obj.GetNamespace(), obj.GetName(), string(obj.GetUID()))):
 			return fail(http.StatusForbidden, "job %s does not serve request %s", c.jobObj.Name, name)
 		}
 		if st.Phase == wsnapv1.SnapshotSucceeded || st.Phase == wsnapv1.SnapshotFailed {
