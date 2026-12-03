@@ -719,7 +719,7 @@ func TestWaitAndCompleteRequests(t *testing.T) {
 type statusCompat struct{ client.Client }
 
 func restoreReq(name, wsName, phase, claimedBy string) *wsnapv1.WorkspaceRestore {
-	return &wsnapv1.WorkspaceRestore{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name},
+	return &wsnapv1.WorkspaceRestore{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: name, UID: types.UID("req-" + name)},
 		Spec:   wsnapv1.WorkspaceRestoreSpec{WorkspaceName: wsName, SnapshotID: "snap-7", SourceWorkspace: "parent"},
 		Status: wsnapv1.WorkspaceSnapshotStatus{Phase: phase, ClaimedBy: claimedBy}}
 }
@@ -755,17 +755,18 @@ func TestClaimedRestoreAuthorization(t *testing.T) {
 }
 
 func TestRestorerJobRoles(t *testing.T) {
+	jobName := workspace.RequestJobName(true, ns, "r", "req-r")
 	job := &batchv1.Job{
-		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "wsnap-reqr-x", UID: "job-uid",
+		ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: jobName, UID: "job-uid",
 			Labels: map[string]string{wsnapv1.LabelManagedBy: wsnapv1.ManagedByValue, wsnapv1.LabelJob: "restorer",
 				wsnapv1.LabelJobWorkspace: "ws1", wsnapv1.LabelRepository: "repo"},
 			Annotations: map[string]string{wsnapv1.AnnotationRequest: "r"}},
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "restorer-pod", UID: "rp",
 		Labels:          map[string]string{wsnapv1.LabelJob: "restorer"},
-		OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: "wsnap-reqr-x", UID: "job-uid", Controller: ptr.To(true)}}}}
+		OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: jobName, UID: "job-uid", Controller: ptr.To(true)}}}}
 	ws := &wsnapv1.Workspace{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "ws1"}, Spec: wsnapv1.WorkspaceSpec{RepositoryName: "repo"},
-		Status: wsnapv1.WorkspaceStatus{Jobs: []wsnapv1.JobRef{{Name: "wsnap-reqr-x", UID: "job-uid", Kind: "restorer"}}}}
+		Status: wsnapv1.WorkspaceStatus{Jobs: []wsnapv1.JobRef{{Name: jobName, UID: "job-uid", Kind: "restorer"}}}}
 	e := forkEnv(t, job, pod, ws, restoreReq("r", "ws1", wsnapv1.SnapshotRunning, ""), restoreReq("other", "ws1", wsnapv1.SnapshotRunning, ""))
 	for _, tc := range []struct {
 		role protocol.Role
@@ -788,6 +789,66 @@ func TestRestorerJobRoles(t *testing.T) {
 	_ = e.client.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: "r"}, &got)
 	if got.Status.Phase != wsnapv1.SnapshotSucceeded || got.Status.Executor != "restorer" || got.Status.SnapshotID != "snap-7" {
 		t.Errorf("restore request status = %+v", got.Status)
+	}
+}
+
+func TestOldRequestJobCannotReportToReplacement(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		name := "snapshot"
+		kind := wsnapv1.JobMover
+		role := protocol.RoleMover
+		op := protocol.OpSnapshot
+		if restore {
+			name, kind, role, op = "restore", wsnapv1.JobRestorer, protocol.RoleRestore, protocol.OpRestore
+		}
+		t.Run(name, func(t *testing.T) {
+			jobName := workspace.RequestJobName(restore, ns, "r", "old-request-uid")
+			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: jobName, UID: "old-job-uid",
+				Labels: map[string]string{wsnapv1.LabelManagedBy: wsnapv1.ManagedByValue, wsnapv1.LabelJob: kind,
+					wsnapv1.LabelJobWorkspace: "ws1", wsnapv1.LabelRepository: "repo"},
+				Annotations: map[string]string{wsnapv1.AnnotationRequest: "r"}}}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "old-job-pod", UID: "old-pod-uid",
+				Labels:          map[string]string{wsnapv1.LabelJob: kind},
+				OwnerReferences: []metav1.OwnerReference{{Kind: "Job", Name: jobName, UID: job.UID, Controller: ptr.To(true)}}}}
+			ws := &wsnapv1.Workspace{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "ws1"},
+				Spec:   wsnapv1.WorkspaceSpec{RepositoryName: "repo"},
+				Status: wsnapv1.WorkspaceStatus{Jobs: []wsnapv1.JobRef{{Name: jobName, UID: string(job.UID), Kind: kind}}}}
+			var req client.Object
+			if restore {
+				r := restoreReq("r", "ws1", wsnapv1.SnapshotRunning, "")
+				r.UID = "new-request-uid"
+				req = r
+			} else {
+				req = &wsnapv1.WorkspaceSnapshot{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "r", UID: "new-request-uid"},
+					Spec:   wsnapv1.WorkspaceSnapshotSpec{WorkspaceName: "ws1"},
+					Status: wsnapv1.WorkspaceSnapshotStatus{Phase: wsnapv1.SnapshotRunning}}
+			}
+			e := newEnv(t, job, pod, ws, req)
+			if restore {
+				if rec, _ := e.call(t, "/v1/credentials", "token-old-job-pod", protocol.CredentialsRequest{Role: role, Request: "r"}); rec.Code != http.StatusForbidden {
+					t.Fatalf("old restorer got new request credentials: %d (%s)", rec.Code, rec.Body.String())
+				}
+			}
+			rec, _ := e.call(t, "/v1/report", "token-old-job-pod", protocol.Report{
+				Role: role, Operation: op, Request: "r", SnapshotID: "stale-snapshot"})
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("old job reported to new request: %d (%s)", rec.Code, rec.Body.String())
+			}
+			if !restore {
+				rec, _ := e.call(t, "/v1/report", "token-old-job-pod", protocol.Report{
+					Role: protocol.RoleRestore, Operation: protocol.OpRestore, SnapshotID: "spoofed-restore"})
+				if rec.Code != http.StatusForbidden {
+					t.Fatalf("mover reported an unauthorized restore: %d (%s)", rec.Code, rec.Body.String())
+				}
+			}
+			var got wsnapv1.Workspace
+			if err := e.client.Get(context.Background(), types.NamespacedName{Namespace: ns, Name: "ws1"}, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Status.LastSnapshot != nil || got.Status.LastRestore != nil || got.Status.LastError != "" {
+				t.Fatalf("old job changed Workspace status: %+v", got.Status)
+			}
+		})
 	}
 }
 

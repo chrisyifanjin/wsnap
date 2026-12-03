@@ -12,6 +12,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -323,6 +324,15 @@ func (r *RequestReconciler) startJob(ctx context.Context, sr request, ws *wsnapv
 		[]corev1.Volume{{Name: "workspace", VolumeSource: corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: vol.ClaimName}}}},
 		[]corev1.VolumeMount{{Name: "workspace", MountPath: dataMountPath}})
+	requestKind := "WorkspaceSnapshot"
+	if r.Restore {
+		requestKind = "WorkspaceRestore"
+	}
+	// If a request is deleted while its Job runs, garbage collection stops
+	// that Job and its Pods. Otherwise it can keep using the PVC after the
+	// request that authorized the operation no longer exists.
+	job.OwnerReferences = []metav1.OwnerReference{{APIVersion: wsnapv1.GroupVersion.String(), Kind: requestKind,
+		Name: sr.GetName(), UID: sr.GetUID(), Controller: ptr.To(true)}}
 	// The writer recorded now is the one whose data the Job captures.
 	job.Annotations = map[string]string{wsnapv1.AnnotationVolumeName: claim.Spec.VolumeName, wsnapv1.AnnotationRequest: sr.GetName(),
 		workspace.AnnotationClaimUID: vol.ClaimUID, workspace.AnnotationPVUID: vol.VolumeUID,
@@ -416,11 +426,8 @@ func (r *RequestReconciler) finish(ctx context.Context, sr request, msg string) 
 // requestJobName differs per kind, so a snapshot and a restore request
 // with the same name never share a Job.
 func requestJobName(sr request) string {
-	kind := "s"
-	if _, ok := sr.obj.(*wsnapv1.WorkspaceRestore); ok {
-		kind = "r"
-	}
-	return "wsnap-req" + kind + "-" + shortHash(sr.GetNamespace(), sr.GetName(), string(sr.GetUID()))
+	_, restore := sr.obj.(*wsnapv1.WorkspaceRestore)
+	return workspace.RequestJobName(restore, sr.GetNamespace(), sr.GetName(), string(sr.GetUID()))
 }
 
 // SetupWithManager registers the reconciler and watches its Jobs.

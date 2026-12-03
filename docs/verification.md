@@ -142,6 +142,8 @@ multi-node scenario: `kind create cluster --name wsnap --config test/e2e/kind-mu
 | `singlewriter` | A second Pod waits for the first, then restores its final snapshot within seconds. |
 | `requests` | Snapshot and restore requests served by the sidecar and by Jobs, a request file, an in-place rollback, a fork across engines. |
 | `chaos` | Controller stopped while a Pod dies, leader killed during a rescue, storage stopped and started, sidecar killed with SIGKILL, a crash with an immediate replacement Pod. |
+| `rescue_deletion` | Deletes a Workspace while a rescue mover runs; checks that its Job, claim, and protected PV are removed in order. |
+| `request_deletion` | Deletes an idle snapshot request while its mover runs; checks that the Job is owned by that request UID and its Pod is removed. |
 | `tls` | The broker over HTTPS: sidecars and Jobs verify its CA; an untrusted CA and plain HTTP are refused. |
 | `multinode` | Restore on another node, a mover that follows a node-local PV, a drain that takes a final snapshot. |
 | `worker` | Worker mode: the workload Pod gets only a gate; a worker on its node serves a live request, takes the final snapshot with the last write after the workload stops, and restores a new workload on a new PVC. A `ReadWriteOncePod` claim is refused. |
@@ -155,7 +157,7 @@ The scenarios form seven groups that share no state:
 |---|---|
 | `controlplane` | `webhook`, `gateway`, `tls`, `multinode` |
 | `volumes` | `storage_policy`, `workspace_identity`, `pvc`, `ephemeral`, `sandbox`, `emptydir`, `singlewriter`, `requests` |
-| `failures` | `chaos` |
+| `failures` | `chaos`, `rescue_deletion`, `request_deletion` |
 | `worker` | `worker` |
 | `runtimes` | `runtimes` |
 | `kata` | `kata` |

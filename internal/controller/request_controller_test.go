@@ -408,6 +408,34 @@ func TestJobsAreRegisteredInWorkspaceStatus(t *testing.T) {
 	}
 }
 
+func TestRequestJobIsOwnedByRequestUID(t *testing.T) {
+	for _, restore := range []bool{false, true} {
+		name := "snapshot"
+		var obj requestObj = snapReq(time.Now(), "", "")
+		kind := "WorkspaceSnapshot"
+		if restore {
+			name, kind = "restore", "WorkspaceRestore"
+			obj = &wsnapv1.WorkspaceRestore{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "req", UID: "req-uid", CreationTimestamp: metav1.Now()},
+				Spec: wsnapv1.WorkspaceRestoreSpec{WorkspaceName: "ws1", SnapshotID: "s1"}}
+		}
+		t.Run(name, func(t *testing.T) {
+			r, c := requestEnv(t, obj, wsWith(pvcVol, nil), boundClaim())
+			r.Restore = restore
+			if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "req"}}); err != nil {
+				t.Fatal(err)
+			}
+			var job batchv1.Job
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: requestJobName(request{obj})}, &job); err != nil {
+				t.Fatal(err)
+			}
+			owner := metav1.GetControllerOf(&job)
+			if owner == nil || owner.APIVersion != wsnapv1.GroupVersion.String() || owner.Kind != kind || owner.Name != "req" || owner.UID != obj.GetUID() {
+				t.Fatalf("Job owner = %+v, want %s req UID %s", owner, kind, obj.GetUID())
+			}
+		})
+	}
+}
+
 // TestTerminatingClaimantKeepsItsClaim (reviewer #3 finding 6): a sidecar
 // that is shutting down still finishes and reports what it claimed; the
 // controller must not fail or reroute the request meanwhile.

@@ -392,6 +392,11 @@ EOF
 kubectl get wssnap,wsrestore
 ```
 
+Deleting a request stops its mover or restorer Job through Kubernetes
+garbage collection. The Job is owned by that request's UID; a new request
+with the same name cannot receive the old Job's credentials or report. A
+restore already running may have changed the volume before its Pod stops.
+
 From inside the sandbox, any process can ask for a checkpoint:
 
 ```sh
