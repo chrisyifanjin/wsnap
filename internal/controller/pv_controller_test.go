@@ -322,6 +322,73 @@ func TestReleasedWithoutFinalSnapshotIsRescued(t *testing.T) {
 	}
 }
 
+func TestRescueRejectsReplacementMoverWithForgedWriter(t *testing.T) {
+	pv := releasedPV(map[string]string{
+		wsnapv1.AnnotationRescue:      wsnapv1.RescueRunning,
+		workspace.AnnotationWriterPod: "new-writer", workspace.AnnotationFinalPod: "old-writer",
+	})
+	pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: testNS, Name: rescueClaimName(pv.Name), UID: "rescue-uid"}
+	pv.Status.Phase = corev1.VolumeBound
+	ws := testWorkspace(func(ws *wsnapv1.Workspace) {
+		ws.Status.Jobs = []wsnapv1.JobRef{{Name: moverJobName(pv.Name), UID: "original-job", Kind: wsnapv1.JobMover,
+			ClaimName: rescueClaimName(pv.Name), ClaimUID: "rescue-uid", VolumeName: pv.Name, VolumeUID: string(pv.UID)}}
+	})
+	// A namespace user can replace a Job and edit its annotations. Neither
+	// its Complete condition nor its forged writer identity proves a save.
+	replacement := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{
+		Namespace: testNS, Name: moverJobName(pv.Name), UID: "replacement-job",
+		Labels: map[string]string{wsnapv1.LabelManagedBy: wsnapv1.ManagedByValue, wsnapv1.LabelJob: wsnapv1.JobMover},
+		Annotations: map[string]string{workspace.AnnotationPVUID: string(pv.UID), workspace.AnnotationClaimUID: "rescue-uid",
+			workspace.AnnotationWriterPod: "old-writer"},
+	}, Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}}
+	r, c := newPVReconciler(t, ws, pv, rescueClaimFixture(pv, "rescue-uid"), replacement)
+	_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: pv.Name}})
+	if err == nil || !strings.Contains(err.Error(), "not registered") {
+		t.Fatalf("replacement mover was accepted instead of removed: %v", err)
+	}
+	var removed batchv1.Job
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: replacement.Name}, &removed); !apierrors.IsNotFound(err) {
+		t.Fatalf("replacement mover remained after rejection: %v", err)
+	}
+	got := getPV(t, c)
+	if got.Annotations[wsnapv1.AnnotationRescue] == wsnapv1.RescueDone || got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Fatalf("replacement mover released unsaved volume: %+v", got)
+	}
+	var claim corev1.PersistentVolumeClaim
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: rescueClaimName(pv.Name)}, &claim); err != nil {
+		t.Fatalf("replacement mover deleted rescue claim: %v", err)
+	}
+	reconcilePV(t, r)
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: replacement.Name}, &removed); err != nil {
+		t.Fatalf("registered mover was not recreated: %v", err)
+	}
+}
+
+func TestRescueIgnoresMutableMoverWriterAnnotation(t *testing.T) {
+	r, c := newPVReconciler(t, testWorkspace(), releasedPV(map[string]string{
+		workspace.AnnotationWriterPod: "new-writer", workspace.AnnotationFinalPod: "old-writer",
+	}))
+	reconcilePV(t, r)
+	var job batchv1.Job
+	key := types.NamespacedName{Namespace: testNS, Name: moverJobName("pv-1")}
+	if err := c.Get(context.Background(), key, &job); err != nil {
+		t.Fatal(err)
+	}
+	job.Annotations[workspace.AnnotationWriterPod] = "old-writer"
+	if err := c.Update(context.Background(), &job); err != nil {
+		t.Fatal(err)
+	}
+	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
+	if err := c.Status().Update(context.Background(), &job); err != nil {
+		t.Fatal(err)
+	}
+	reconcilePV(t, r)
+	got := getPV(t, c)
+	if got.Annotations[wsnapv1.AnnotationRescue] != wsnapv1.RescueFailed || got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Fatalf("mutable mover annotation released unsaved data: %+v", got)
+	}
+}
+
 func TestDeletedWorkspaceCleansUpRunningRescue(t *testing.T) {
 	for _, withJob := range []bool{false, true} {
 		t.Run(fmt.Sprintf("job=%t", withJob), func(t *testing.T) {
@@ -673,13 +740,16 @@ func TestMissingMoverJobIsRecreated(t *testing.T) {
 // TestLostAnnotationHeals: a PV bound to its rescue claim but with an empty
 // rescue phase (the stranded state of the old bug) still finishes.
 func TestLostAnnotationHeals(t *testing.T) {
-	pv := releasedPV(map[string]string{workspace.AnnotationWriterPod: "u2", wsnapv1.AnnotationRescue: "", workspace.AnnotationFinalPod: "mover"})
+	pv := releasedPV(map[string]string{workspace.AnnotationWriterPod: "u2", wsnapv1.AnnotationRescue: "", workspace.AnnotationFinalPod: "u2"})
 	pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: testNS, Name: rescueClaimName("pv-1"), UID: "c"}
 	pv.Status.Phase = corev1.VolumeBound
-	done := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: moverJobName("pv-1"),
-		Annotations: map[string]string{workspace.AnnotationClaimUID: "c", workspace.AnnotationPVUID: string(pv.UID)}},
+	done := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: moverJobName("pv-1"), UID: "done-job",
+		Labels:      map[string]string{wsnapv1.LabelJob: wsnapv1.JobMover},
+		Annotations: map[string]string{wsnapv1.AnnotationVolumeName: pv.Name, workspace.AnnotationClaimUID: "c", workspace.AnnotationPVUID: string(pv.UID)}},
+		Spec:   batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "workspace", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: rescueClaimName(pv.Name)}}}}}}},
 		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}}
-	r, c := newPVReconciler(t, testWorkspace(), pv, done)
+	ws := testWorkspace(func(ws *wsnapv1.Workspace) { ws.Status.Jobs = []wsnapv1.JobRef{workspace.JobRef(done)} })
+	r, c := newPVReconciler(t, ws, pv, done)
 	reconcilePV(t, r)
 	if a := getPV(t, c).Annotations[wsnapv1.AnnotationRescue]; a != wsnapv1.RescueDone {
 		t.Fatalf("stranded PV not healed: rescue = %q", a)
@@ -893,9 +963,13 @@ func TestRemovingFailedAnnotationRetriesTheRescue(t *testing.T) {
 	pv := releasedPV(map[string]string{workspace.AnnotationWriterPod: "u2", wsnapv1.AnnotationRescue: ""}) // the operator removed "failed"
 	pv.Spec.ClaimRef = &corev1.ObjectReference{Namespace: testNS, Name: rescueClaimName("pv-1"), UID: "c"}
 	pv.Status.Phase = corev1.VolumeBound
-	failed := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: moverJobName("pv-1"), UID: "old-job"},
+	failed := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: moverJobName("pv-1"), UID: "old-job",
+		Labels:      map[string]string{wsnapv1.LabelJob: wsnapv1.JobMover},
+		Annotations: map[string]string{wsnapv1.AnnotationVolumeName: pv.Name, workspace.AnnotationClaimUID: "c", workspace.AnnotationPVUID: string(pv.UID)}},
+		Spec:   batchv1.JobSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "workspace", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: rescueClaimName(pv.Name)}}}}}}},
 		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue}}}}
-	r, c := newPVReconciler(t, testWorkspace(), pv, rescueClaimFixture(pv, "c"), failed)
+	ws := testWorkspace(func(ws *wsnapv1.Workspace) { ws.Status.Jobs = []wsnapv1.JobRef{workspace.JobRef(failed)} })
+	r, c := newPVReconciler(t, ws, pv, rescueClaimFixture(pv, "c"), failed)
 	reconcilePV(t, r) // deletes the failed Job
 	reconcilePV(t, r) // creates a new one
 	if a := getPV(t, c).Annotations[wsnapv1.AnnotationRescue]; a != wsnapv1.RescueRunning {

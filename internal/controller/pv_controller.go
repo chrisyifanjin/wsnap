@@ -294,6 +294,18 @@ func (r *PVReconciler) checkRescue(ctx context.Context, pv *corev1.PersistentVol
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	// Job status is meaningful only for the exact mover the controller
+	// registered. A namespace user can replace a Job under the same name.
+	if !slices.ContainsFunc(ws.Status.Jobs, func(ref wsnapv1.JobRef) bool {
+		return ref.Kind == wsnapv1.JobMover && workspace.JobRefMatches(ref, &job) &&
+			ref.VolumeName == pv.Name && ref.VolumeUID == string(pv.UID) &&
+			pv.Spec.ClaimRef != nil && ref.ClaimName == pv.Spec.ClaimRef.Name &&
+			ref.ClaimUID == string(pv.Spec.ClaimRef.UID)
+	}) {
+		// startRescue removes an unregistered same-name Job with foreground
+		// deletion and creates a fresh mover on the next reconcile.
+		return ctrl.Result{RequeueAfter: 10 * time.Second}, r.startRescue(ctx, pv, &ws)
+	}
 	for _, c := range job.Status.Conditions {
 		if c.Status != corev1.ConditionTrue {
 			continue
@@ -312,7 +324,9 @@ func (r *PVReconciler) checkRescue(ctx context.Context, pv *corev1.PersistentVol
 				cur.Spec.ClaimRef == nil || job.Annotations[workspace.AnnotationClaimUID] != string(cur.Spec.ClaimRef.UID) {
 				return ctrl.Result{}, fmt.Errorf("mover job %s/%s no longer matches volume %s and its rescue claim", ns, job.Name, pv.Name)
 			}
-			want := cmp.Or(job.Annotations[workspace.AnnotationWriterPod], workspace.FinalByMover)
+			// Job annotations are mutable by namespace users; the PV's own
+			// writer mark is the identity the broker must have finalized.
+			want := cmp.Or(cur.Annotations[workspace.AnnotationWriterPod], workspace.FinalByMover)
 			if cur.Annotations[workspace.AnnotationFinalPod] != want && retry {
 				return r.restartRescue(ctx, pv, &job)
 			}
