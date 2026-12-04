@@ -489,6 +489,12 @@ PVC identity and provisioning checks:
   (`TestCompletedRescueKeepsReplacementClaim`,
   `TestCompletedRescueUsesClaimUIDDeletePrecondition`,
   `TestDoneRescueCleansClaimAfterRestart`).
+- Rescue completion accepts only the registered mover Job's UID and volume
+  identity. A replacement Job's Complete condition and a changed mover
+  annotation cannot turn a previous writer's final mark into proof that
+  the current writer's data was saved
+  (`TestRescueRejectsReplacementMoverWithForgedWriter`,
+  `TestRescueIgnoresMutableMoverWriterAnnotation`).
 - `scenario_storage_policy` applies the sample `LimitRange`, `ResourceQuota`,
   and StorageClass admission policy in an isolated namespace. It waits for
   the policy to become active, then checks that a reviewed 1Gi claim is
