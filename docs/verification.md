@@ -471,6 +471,11 @@ PVC identity and provisioning checks:
   Pod asks for credentials. The controller records that identity in
   Workspace status, so editing the Job's annotations cannot change it
   (`TestIdleRequestRejectsReplacedClaim`, `TestJobRoles`).
+- A writer checks active Jobs against their registered UIDs and volume
+  identities in Workspace status. Editing a running Job's labels or volume
+  annotation cannot hide it, and more than 20 active Jobs keep their
+  registrations (`TestWritersWaitForAJobOnTheirVolume`,
+  `TestJobRegistryKeepsMoreThanTwentyActiveJobs`).
 - A mover or restorer checks every live Pod in its namespace before it
   receives credentials. A Pod that mounted the claim after the controller
   started the Job blocks it even without workspace labels or the usual

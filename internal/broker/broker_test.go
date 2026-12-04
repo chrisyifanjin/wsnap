@@ -982,12 +982,25 @@ func TestFinalMarksTheReportersOwnVolume(t *testing.T) {
 func TestWritersWaitForAJobOnTheirVolume(t *testing.T) {
 	pv := &corev1.PersistentVolume{ObjectMeta: metav1.ObjectMeta{Name: "pv-a"}}
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "data-w1"}, Spec: corev1.PersistentVolumeClaimSpec{VolumeName: "pv-a"}}
-	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "wsnap-reqr-1",
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "wsnap-reqr-1", UID: "job-uid",
 		Labels:      map[string]string{wsnapv1.LabelManagedBy: wsnapv1.ManagedByValue, wsnapv1.LabelJob: "restorer"},
 		Annotations: map[string]string{wsnapv1.AnnotationVolumeName: "pv-a"}}}
-	e := newEnv(t, workloadPod("w1", "u1", "ws1"), pv, claim, job)
+	ws := &wsnapv1.Workspace{ObjectMeta: metav1.ObjectMeta{Namespace: ns, Name: "ws1"},
+		Spec:   wsnapv1.WorkspaceSpec{RepositoryName: "repo"},
+		Status: wsnapv1.WorkspaceStatus{Jobs: []wsnapv1.JobRef{{UID: string(job.UID)}}}}
+	e := newEnv(t, workloadPod("w1", "u1", "ws1"), pv, claim, job, ws)
 	if rec, _ := e.call(t, "/v1/credentials", "token-w1", protocol.CredentialsRequest{Role: protocol.RoleRestore}); rec.Code != http.StatusConflict {
 		t.Fatalf("writer got %d while a restorer works on its volume, want 409", rec.Code)
+	}
+	// Job metadata is mutable. The restorer may already hold a credential,
+	// so hiding its labels and volume annotation must not admit a writer.
+	delete(job.Labels, wsnapv1.LabelManagedBy)
+	delete(job.Annotations, wsnapv1.AnnotationVolumeName)
+	if err := e.client.Update(context.Background(), job); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := e.call(t, "/v1/credentials", "token-w1", protocol.CredentialsRequest{Role: protocol.RoleRestore}); rec.Code != http.StatusConflict {
+		t.Fatalf("writer got %d after the active Job hid its metadata, want 409: %s", rec.Code, rec.Body.String())
 	}
 	job.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 	_ = e.client.Status().Update(context.Background(), job)
