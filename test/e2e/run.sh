@@ -292,6 +292,20 @@ setup() {
 	for img in "${images[@]}"; do
 		kind load docker-image --name "$CLUSTER" "$img" >/dev/null
 	done
+	# Each node otherwise pulls the setup client independently. Docker's
+	# multi-platform index cannot be imported by kind when only the host
+	# platform is present, so pull its platform-specific manifest and tag it.
+	# These are the amd64/arm64 manifests of the same minio-client image.
+	local client_digest client_ref
+	case $(uname -m) in
+		x86_64|amd64) client_digest=478936fce366b276e9998d2323ddc1628cf9f9a6088b38dac59281d5c632c4ad ;;
+		arm64|aarch64) client_digest=923adbf599cbd5cc799af3c2997c7a8b9efaa74c22a2ff34e8f6982dd3572815 ;;
+		*) die "unsupported host architecture for MinIO setup image: $(uname -m)" ;;
+	esac
+	client_ref="cgr.dev/chainguard/minio-client@sha256:$client_digest"
+	docker pull "$client_ref" >/dev/null
+	docker tag "$client_ref" wsnap-minio-client:e2e
+	kind load docker-image --name "$CLUSTER" wsnap-minio-client:e2e >/dev/null
 	log "install agent-sandbox, MinIO and wsnap"
 	kubectl apply --server-side -f "$AGENT_SANDBOX_MANIFEST" >/dev/null
 	# The setup Job is not idempotent (policy attach fails when attached).
@@ -1417,6 +1431,12 @@ diagnose() {
 	kubectl -n "$NS" get pvc,jobs,workspaces,workspacesnapshots,workspacerestores -o wide
 	kubectl -n "$NS" get workspaces -o yaml | grep -A12 '^  status:'
 	kubectl -n "$NS" get events --sort-by=.lastTimestamp | tail -40
+	kubectl -n storage get events --sort-by=.lastTimestamp | tail -40
+	for p in $(kubectl -n storage get pods -l job-name=minio-setup -o name 2>/dev/null); do
+		echo "--- $p (MinIO setup)"
+		kubectl -n storage describe "$p"
+		kubectl -n storage logs "$p" --all-containers --prefix --tail=30
+	done
 	for p in $(kubectl -n wsnap-system get pods -l app.kubernetes.io/name=wsnap-controller -o name); do
 		echo "--- $p"
 		kubectl -n wsnap-system logs "$p" --tail=80

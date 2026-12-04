@@ -65,20 +65,24 @@ spec:
       # sharing the mc config directory.
       initContainers:
       - name: alias
-        image: cgr.dev/chainguard/minio-client:latest
+        image: wsnap-minio-client:e2e
+        imagePullPolicy: Never
         args: [--config-dir, /cfg, alias, set, local, http://minio.storage.svc:9000, minioadmin, minioadmin123]
         volumeMounts: [{name: cfg, mountPath: /cfg}]
       - name: bucket
-        image: cgr.dev/chainguard/minio-client:latest
+        image: wsnap-minio-client:e2e
+        imagePullPolicy: Never
         args: [--config-dir, /cfg, mb, --ignore-existing, local/wsnap]
         volumeMounts: [{name: cfg, mountPath: /cfg}]
       - name: user
-        image: cgr.dev/chainguard/minio-client:latest
+        image: wsnap-minio-client:e2e
+        imagePullPolicy: Never
         args: [--config-dir, /cfg, admin, user, add, local, broker, brokersecret123]
         volumeMounts: [{name: cfg, mountPath: /cfg}]
       containers:
       - name: policy
-        image: cgr.dev/chainguard/minio-client:latest
+        image: wsnap-minio-client:e2e
+        imagePullPolicy: Never
         args: [--config-dir, /cfg, admin, policy, attach, local, readwrite, --user, broker]
         volumeMounts: [{name: cfg, mountPath: /cfg}]
       volumes:
