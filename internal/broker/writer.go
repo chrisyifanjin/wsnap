@@ -199,7 +199,7 @@ func (s *Server) trackVolume(ctx context.Context, c *caller, consumeRestoreFrom 
 	if c.job == wsnapv1.JobWorker && c.jobObj != nil {
 		selfJob = string(c.jobObj.UID)
 	}
-	if err := s.checkNoActiveJob(ctx, c.id.Namespace, ref.VolumeName, selfJob); err != nil {
+	if err := s.checkNoActiveJob(ctx, c.id.Namespace, c.id.Name, ref.VolumeName, selfJob); err != nil {
 		return err
 	}
 	// Claim the writer role with a compare-and-set: two Pods starting at
@@ -286,9 +286,32 @@ func (s *Server) checkNoWorkloadOnVolume(ctx context.Context, c *caller) error {
 // restorer) works on the same volume. Both would write it, and a mover
 // that finishes after the new writer started would mark the volume final
 // without the new writer's data.
-func (s *Server) checkNoActiveJob(ctx context.Context, namespace, volumeName, selfJobUID string) error {
+func (s *Server) checkNoActiveJob(ctx context.Context, namespace, workspaceName, volumeName, selfJobUID string) error {
 	if volumeName == "" {
 		return nil
+	}
+	// Job labels and annotations can be edited while its Pod holds a
+	// credential. The controller's registration records the volume and Job
+	// UIDs in Workspace status, outside that mutable metadata.
+	var ws wsnapv1.Workspace
+	if err := s.Reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: workspaceName}, &ws); err != nil {
+		return upstream(err, "check jobs of workspace %s", workspaceName)
+	}
+	for _, ref := range ws.Status.Jobs {
+		if ref.VolumeName != volumeName || ref.UID == selfJobUID {
+			continue
+		}
+		var j batchv1.Job
+		err := s.Reader.Get(ctx, client.ObjectKey{Namespace: namespace, Name: ref.Name}, &j)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return upstream(err, "check job %s", ref.Name)
+		}
+		if string(j.UID) == ref.UID && !jobDone(&j) {
+			return fail(http.StatusConflict, "%s job %s is working on volume %s; waiting", ref.Kind, ref.Name, volumeName)
+		}
 	}
 	var jobs batchv1.JobList
 	// Live: a Job created a moment ago may not be in the cache yet.

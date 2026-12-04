@@ -652,3 +652,26 @@ func TestJobRegistryKeepsRunningJobs(t *testing.T) {
 		t.Fatalf("the running Job's entry was dropped: %+v", got.Status.Jobs)
 	}
 }
+
+func TestJobRegistryKeepsMoreThanTwentyActiveJobs(t *testing.T) {
+	ws := wsWith(pvcVol, nil)
+	objs := []client.Object{ws}
+	for i := range maxRecordedJobs {
+		name := fmt.Sprintf("running-%d", i)
+		uid := types.UID(fmt.Sprintf("run-uid-%d", i))
+		objs = append(objs, &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: name, UID: uid}})
+		ws.Status.Jobs = append(ws.Status.Jobs, wsnapv1.JobRef{Name: name, UID: string(uid), Kind: wsnapv1.JobMover, VolumeName: fmt.Sprintf("pv-%d", i)})
+	}
+	r, c := requestEnv(t, objs...)
+	job := r.Jobs.newAgentJob("mover", "new-job", ws, &wsnapv1.SnapshotRepository{}, nil, nil, nil)
+	if err := createJob(context.Background(), c, c, job, "ws1"); err != nil {
+		t.Fatal(err)
+	}
+	var got wsnapv1.Workspace
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: testNS, Name: "ws1"}, &got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Status.Jobs) != maxRecordedJobs+1 {
+		t.Fatalf("dropped an active Job registration: got %d entries, want %d", len(got.Status.Jobs), maxRecordedJobs+1)
+	}
+}

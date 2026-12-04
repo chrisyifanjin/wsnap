@@ -120,7 +120,8 @@ func maintenanceJobName(ws *wsnapv1.Workspace) string {
 	return fmt.Sprintf("wsnap-maint-%s", shortHash(ws.Namespace, ws.Name, ws.Status.LastSnapshot.ID))
 }
 
-// maxRecordedJobs bounds Workspace.status.jobs; the oldest entries go first.
+// maxRecordedJobs is the target size for historical Job registrations.
+// Active Jobs must keep their entries even when more than this many run.
 const maxRecordedJobs = 20
 
 // createJob creates job and records its UID in the Workspace status, which
@@ -172,19 +173,16 @@ func createJob(ctx context.Context, c client.Client, r client.Reader, job *batch
 		}
 		ws.Status.Jobs = append(ws.Status.Jobs, ref)
 		if len(ws.Status.Jobs) > maxRecordedJobs {
-			// Drop entries of Jobs that are gone first: dropping a running
-			// Job's entry would make the broker refuse it.
+			// A running Job's registration also fences a new writer even if
+			// someone edits the Job's labels or annotations. Never evict it.
 			ws.Status.Jobs = slices.DeleteFunc(ws.Status.Jobs, func(j wsnapv1.JobRef) bool {
 				if j.UID == ref.UID {
 					return false
 				}
 				var cur batchv1.Job
 				err := r.Get(ctx, client.ObjectKey{Namespace: job.Namespace, Name: j.Name}, &cur)
-				return apierrors.IsNotFound(err) || (err == nil && string(cur.UID) != j.UID)
+				return apierrors.IsNotFound(err) || (err == nil && (string(cur.UID) != j.UID || jobFinished(&cur)))
 			})
-		}
-		if n := len(ws.Status.Jobs); n > maxRecordedJobs {
-			ws.Status.Jobs = ws.Status.Jobs[n-maxRecordedJobs:]
 		}
 		return c.Status().Update(ctx, &ws)
 	})
