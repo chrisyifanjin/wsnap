@@ -150,7 +150,7 @@ webhooks:
       namespace: wsnap-system
       path: /mutate-pods
   rules:
-  - operations: [CREATE]
+  - operations: [CREATE, UPDATE]
     apiGroups: [""]
     apiVersions: [v1]
     resources: [pods]
