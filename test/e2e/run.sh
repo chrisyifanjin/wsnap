@@ -571,6 +571,17 @@ scenario_workspace_identity() {
 	fi
 	[[ $rejected == *'repositoryName is immutable'* ]] || die "repository change failed for an unexpected reason: $rejected"
 	[[ $(ws_field ws-repo-identity .spec.repositoryName) == kopia-s3 ]] || die "rejected update changed repositoryName"
+	apply_pod identity-pod ws-repo-identity kopia-s3 emptydir no >/dev/null
+	if rejected=$(kubectl -n "$NS" label pod identity-pod wsnap.dev/workspace=other --overwrite 2>&1); then
+		die "Pod accepted a workspace identity change after creation"
+	fi
+	[[ $rejected == *'wsnap.dev/workspace is immutable after Pod creation'* ]] || die "Pod workspace update failed for an unexpected reason: $rejected"
+	if rejected=$(kubectl -n "$NS" annotate pod identity-pod wsnap.dev/volume=other --overwrite 2>&1); then
+		die "Pod accepted a workspace volume change after creation"
+	fi
+	[[ $rejected == *'wsnap.dev/volume is immutable after Pod creation'* ]] || die "Pod volume update failed for an unexpected reason: $rejected"
+	kubectl -n "$NS" label pod identity-pod example.com/ordinary=allowed >/dev/null
+	kubectl -n "$NS" delete pod identity-pod --wait=true >/dev/null
 	kubectl -n "$NS" patch workspace ws-repo-identity --type merge -p '{"spec":{"restoreFrom":{"snapshotID":"example"}}}' >/dev/null
 	if rejected=$(apply_pod repo-mismatch ws-repo-identity restic-s3 emptydir no 2>&1); then
 		die "Pod with a different repository was admitted into the existing Workspace"
@@ -578,7 +589,7 @@ scenario_workspace_identity() {
 	[[ $rejected == *'workspace ws-repo-identity uses repository kopia-s3, but pod asks for restic-s3'* ]] ||
 		die "mismatched Pod was denied for an unexpected reason: $rejected"
 	kubectl -n "$NS" delete workspace ws-repo-identity --wait=true >/dev/null
-	pass "repositoryName is immutable; a mismatched Pod is denied; unrelated updates remain allowed"
+	pass "repositoryName and Pod identity are immutable; mismatched Pods are denied; unrelated updates remain allowed"
 }
 
 scenario_ephemeral() {

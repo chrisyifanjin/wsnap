@@ -84,6 +84,60 @@ func handle(t *testing.T, h *Handler, p *corev1.Pod) admission.Response {
 		Namespace: p.Namespace, Operation: admissionv1.Create, Object: runtime.RawExtension{Raw: raw}}})
 }
 
+func TestPodUpdateCannotChangeWorkspaceIdentity(t *testing.T) {
+	h := &Handler{Config: cfg, Decoder: admission.NewDecoder(clientgoscheme.Scheme)}
+	cases := []struct {
+		name   string
+		change func(*corev1.Pod)
+	}{
+		{"workspace label", func(p *corev1.Pod) { p.Labels[wsnapv1.LabelWorkspace] = "other" }},
+		{"remove workspace label", func(p *corev1.Pod) { delete(p.Labels, wsnapv1.LabelWorkspace) }},
+		{"repository label", func(p *corev1.Pod) { p.Labels[wsnapv1.LabelRepository] = "other" }},
+		{"volume annotation", func(p *corev1.Pod) { p.Annotations = map[string]string{wsnapv1.AnnotationVolume: "other"} }},
+		{"sidecar annotation", func(p *corev1.Pod) { p.Annotations = map[string]string{wsnapv1.AnnotationSidecar: "other"} }},
+		{"job label", func(p *corev1.Pod) { p.Labels[wsnapv1.LabelJob] = wsnapv1.JobWorker }},
+		{"job workspace label", func(p *corev1.Pod) { p.Labels[wsnapv1.LabelJobWorkspace] = "other" }},
+		{"managed by label", func(p *corev1.Pod) { p.Labels[wsnapv1.LabelManagedBy] = wsnapv1.ManagedByValue }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			old := labeledPod()
+			updated := old.DeepCopy()
+			tc.change(updated)
+			before, _ := json.Marshal(old)
+			after, _ := json.Marshal(updated)
+			res := h.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+				Namespace: updated.Namespace, Operation: admissionv1.Update,
+				OldObject: runtime.RawExtension{Raw: before}, Object: runtime.RawExtension{Raw: after}}})
+			if res.Allowed || !strings.Contains(res.Result.Message, "immutable after Pod creation") {
+				t.Fatalf("identity update allowed=%v, message=%q", res.Allowed, res.Result.Message)
+			}
+		})
+	}
+	old := labeledPod()
+	updated := old.DeepCopy()
+	updated.Labels["example.com/ordinary"] = "new"
+	before, _ := json.Marshal(old)
+	after, _ := json.Marshal(updated)
+	res := h.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Namespace: updated.Namespace, Operation: admissionv1.Update,
+		OldObject: runtime.RawExtension{Raw: before}, Object: runtime.RawExtension{Raw: after}}})
+	if !res.Allowed {
+		t.Fatalf("unrelated metadata update denied: %s", res.Result.Message)
+	}
+	old = labeledPod(func(p *corev1.Pod) { delete(p.Labels, wsnapv1.LabelWorkspace) })
+	updated = old.DeepCopy()
+	updated.Labels[wsnapv1.LabelWorkspace] = "ws"
+	before, _ = json.Marshal(old)
+	after, _ = json.Marshal(updated)
+	res = h.Handle(context.Background(), admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+		Namespace: updated.Namespace, Operation: admissionv1.Update,
+		OldObject: runtime.RawExtension{Raw: before}, Object: runtime.RawExtension{Raw: after}}})
+	if res.Allowed || !strings.Contains(res.Result.Message, "wsnap.dev/workspace is immutable") {
+		t.Fatalf("adding workspace label after creation allowed=%v, message=%q", res.Allowed, res.Result.Message)
+	}
+}
+
 func TestExistingWorkspaceRejectsDifferentPodRepository(t *testing.T) {
 	scheme := runtime.NewScheme()
 	if err := clientgoscheme.AddToScheme(scheme); err != nil {
