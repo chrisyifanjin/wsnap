@@ -76,10 +76,23 @@ func (r *RequestReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		// Stop a Job that is still running: a request that reads Failed
 		// must not keep changing the volume, and a retry must not run a
 		// second Job beside it.
-		bg := metav1.DeletePropagationBackground
-		job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: sr.GetNamespace(), Name: requestJobName(sr)}}
-		if err := r.Delete(ctx, job, &client.DeleteOptions{PropagationPolicy: &bg}); client.IgnoreNotFound(err) != nil {
+		var job batchv1.Job
+		err := r.Reader.Get(ctx, types.NamespacedName{Namespace: sr.GetNamespace(), Name: requestJobName(sr)}, &job)
+		if err != nil && !apierrors.IsNotFound(err) {
 			return ctrl.Result{}, err
+		}
+		if err == nil {
+			ref, err := r.registeredRequestJob(ctx, sr, &job)
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if ref != nil {
+				bg, uid := metav1.DeletePropagationBackground, job.UID
+				if err := r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &bg,
+					Preconditions: &metav1.Preconditions{UID: &uid}}); client.IgnoreNotFound(err) != nil {
+					return ctrl.Result{}, err
+				}
+			}
 		}
 		return ctrl.Result{}, r.finish(ctx, sr, fmt.Sprintf("no executor finished within %s", RequestTimeout))
 	}
@@ -182,16 +195,22 @@ func (r *RequestReconciler) cleanupFinishedJob(ctx context.Context, sr request) 
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	if job.Labels[wsnapv1.LabelJob] != r.jobKind() || job.Annotations[wsnapv1.AnnotationRequest] != sr.GetName() {
-		// Not this request's Job (see createJob for same-name Jobs wsnap
-		// did not create). Leave it; retrying would never succeed.
+	ref, err := r.registeredRequestJob(ctx, sr, &job)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if ref == nil {
+		// A same-name Job that wsnap did not register belongs to someone
+		// else; its mutable labels and annotations do not prove ownership.
 		return ctrl.Result{}, nil
 	}
 	if !jobFinished(&job) {
 		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 	}
 	bg := metav1.DeletePropagationBackground
-	return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &bg}))
+	uid := job.UID
+	return ctrl.Result{}, client.IgnoreNotFound(r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &bg,
+		Preconditions: &metav1.Preconditions{UID: &uid}}))
 }
 
 // request wraps a request object for brevity.
@@ -370,6 +389,22 @@ func (r *RequestReconciler) checkJob(ctx context.Context, sr request, recheck ct
 		}
 		return r.startJob(ctx, sr, &ws, recheck)
 	}
+	ref, err := r.registeredRequestJob(ctx, sr, &job)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if ref == nil || !workspace.JobRefMatches(*ref, &job) {
+		// The request was marked Running before createJob registered its
+		// Job, or another actor occupied the name. A forged Failed condition
+		// must not decide the request's outcome. Remove the Job before
+		// recreating it so its Pod cannot keep using the PVC.
+		fg, uid := metav1.DeletePropagationForeground, job.UID
+		if err := r.Delete(ctx, &job, &client.DeleteOptions{PropagationPolicy: &fg,
+			Preconditions: &metav1.Preconditions{UID: &uid}}); client.IgnoreNotFound(err) != nil {
+			return ctrl.Result{}, err
+		}
+		return ctrl.Result{RequeueAfter: time.Second}, nil
+	}
 	for _, c := range job.Status.Conditions {
 		if c.Type == batchv1.JobFailed && c.Status == corev1.ConditionTrue {
 			return ctrl.Result{}, r.finish(ctx, sr, r.jobKind()+" job failed: "+c.Message)
@@ -377,6 +412,37 @@ func (r *RequestReconciler) checkJob(ctx context.Context, sr request, recheck ct
 	}
 	// Success is recorded by the Job's report through the broker.
 	return recheck, nil
+}
+
+// registeredRequestJob reads the controller's Job registration rather than
+// trusting labels or annotations on a Job with the expected name.
+func (r *RequestReconciler) registeredRequestJob(ctx context.Context, sr request, job *batchv1.Job) (*wsnapv1.JobRef, error) {
+	if job.UID == "" || job.Name != requestJobName(sr) || sr.GetUID() == "" {
+		return nil, nil
+	}
+	kind := "WorkspaceSnapshot"
+	if r.Restore {
+		kind = "WorkspaceRestore"
+	}
+	owner := metav1.GetControllerOf(job)
+	if owner == nil || owner.APIVersion != wsnapv1.GroupVersion.String() || owner.Kind != kind ||
+		owner.Name != sr.GetName() || owner.UID != sr.GetUID() {
+		return nil, nil
+	}
+	var ws wsnapv1.Workspace
+	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: sr.GetNamespace(), Name: sr.GetWorkspaceName()}, &ws); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	for i := range ws.Status.Jobs {
+		ref := &ws.Status.Jobs[i]
+		if ref.UID == string(job.UID) && ref.Name == job.Name && ref.Kind == r.jobKind() {
+			return ref, nil
+		}
+	}
+	return nil, nil
 }
 
 // otherJobOnVolume names another unfinished wsnap Job on the volume, or "".

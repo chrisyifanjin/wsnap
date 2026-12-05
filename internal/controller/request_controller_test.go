@@ -3,7 +3,6 @@ package controller
 import (
 	"context"
 	"fmt"
-	"k8s.io/utils/ptr"
 	"slices"
 	"sync"
 	"testing"
@@ -15,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -173,11 +173,34 @@ func TestRequestRouting(t *testing.T) {
 
 func TestRequestMoverFailure(t *testing.T) {
 	sr := snapReq(time.Now(), wsnapv1.SnapshotRunning, "mover")
-	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr})},
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr}), UID: "job-uid",
+		Labels: map[string]string{wsnapv1.LabelJob: wsnapv1.JobMover},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: wsnapv1.GroupVersion.String(), Kind: "WorkspaceSnapshot",
+			Name: sr.Name, UID: sr.UID, Controller: ptr.To(true)}},
+	},
 		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "BackoffLimitExceeded"}}}}
-	r, c := requestEnv(t, sr, job)
+	ws := wsWith(pvcVol, nil)
+	ws.Status.Jobs = []wsnapv1.JobRef{workspace.JobRef(job)}
+	r, c := requestEnv(t, sr, ws, job)
 	if got := reconcileReq(t, r, c); got.Status.Phase != wsnapv1.SnapshotFailed {
 		t.Fatalf("phase %q after the mover failed", got.Status.Phase)
+	}
+}
+
+func TestRunningRequestRejectsUnregisteredFailedJob(t *testing.T) {
+	sr := snapReq(time.Now(), wsnapv1.SnapshotRunning, wsnapv1.JobMover)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr}), UID: "unregistered",
+		Labels:      map[string]string{wsnapv1.LabelJob: wsnapv1.JobMover},
+		Annotations: map[string]string{wsnapv1.AnnotationRequest: sr.Name}},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobFailed, Status: corev1.ConditionTrue, Message: "forged failure"}}}}
+	r, c := requestEnv(t, sr, wsWith(pvcVol, nil), boundClaim(), job)
+	got := reconcileReq(t, r, c)
+	if got.Status.Phase != wsnapv1.SnapshotRunning {
+		t.Fatalf("unregistered Job changed request phase to %q: %s", got.Status.Phase, got.Status.Message)
+	}
+	var current batchv1.Job
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(job), &current); err == nil {
+		t.Fatalf("unregistered Job still blocks request: %+v", current.Status)
 	}
 }
 
@@ -187,6 +210,21 @@ func TestTerminalRequestIsLeftAlone(t *testing.T) {
 	r, c := requestEnv(t, sr)
 	if got := reconcileReq(t, r, c); got.Status.Phase != wsnapv1.SnapshotSucceeded || got.Status.SnapshotID != "s1" {
 		t.Fatalf("terminal request changed: %+v", got.Status)
+	}
+}
+
+func TestTerminalRequestPreservesUnregisteredSameNameJob(t *testing.T) {
+	sr := snapReq(time.Now(), wsnapv1.SnapshotSucceeded, wsnapv1.JobMover)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr}), UID: "unregistered",
+		Labels:      map[string]string{wsnapv1.LabelJob: wsnapv1.JobMover},
+		Annotations: map[string]string{wsnapv1.AnnotationRequest: sr.Name}},
+		Status: batchv1.JobStatus{Conditions: []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}}}
+	r, c := requestEnv(t, sr, wsWith(pvcVol, nil), job)
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: sr.Name}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(job), &batchv1.Job{}); err != nil {
+		t.Fatalf("unregistered Job was deleted: %v", err)
 	}
 }
 
@@ -205,10 +243,18 @@ func TestTerminalRequestReleasesFinishedJobPVC(t *testing.T) {
 			if restore {
 				kind = "restorer"
 			}
-			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{obj}),
+			ownerKind := "WorkspaceSnapshot"
+			if restore {
+				ownerKind = "WorkspaceRestore"
+			}
+			job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{obj}), UID: "job-uid",
 				Labels:      map[string]string{wsnapv1.LabelJob: kind},
-				Annotations: map[string]string{wsnapv1.AnnotationRequest: "req"}}}
-			r, c := requestEnv(t, obj, job)
+				Annotations: map[string]string{wsnapv1.AnnotationRequest: "req"},
+				OwnerReferences: []metav1.OwnerReference{{APIVersion: wsnapv1.GroupVersion.String(), Kind: ownerKind,
+					Name: obj.GetName(), UID: obj.GetUID(), Controller: ptr.To(true)}}}}
+			ws := wsWith(pvcVol, nil)
+			ws.Status.Jobs = []wsnapv1.JobRef{workspace.JobRef(job)}
+			r, c := requestEnv(t, obj, ws, job)
 			r.Restore = restore
 			if result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: testNS, Name: "req"}}); err != nil || result.RequeueAfter == 0 {
 				t.Fatalf("running job must stay until its agent exits: result=%+v err=%v", result, err)
@@ -387,8 +433,13 @@ func TestRequestWaitsForRegisteredJobDespiteMetadataEdits(t *testing.T) {
 // timeout fails, and any Job created for it is removed.
 func TestTimeoutDeletesTheJob(t *testing.T) {
 	sr := snapReq(time.Now().Add(-RequestTimeout-time.Minute), wsnapv1.SnapshotPending, "")
-	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr})}}
-	r, c := requestEnv(t, sr, job)
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr}), UID: "job-uid",
+		Labels: map[string]string{wsnapv1.LabelJob: wsnapv1.JobMover},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: wsnapv1.GroupVersion.String(), Kind: "WorkspaceSnapshot",
+			Name: sr.Name, UID: sr.UID, Controller: ptr.To(true)}}}}
+	ws := wsWith(pvcVol, nil)
+	ws.Status.Jobs = []wsnapv1.JobRef{workspace.JobRef(job)}
+	r, c := requestEnv(t, sr, job, ws)
 	if got := reconcileReq(t, r, c); got.Status.Phase != wsnapv1.SnapshotFailed {
 		t.Fatalf("phase %q", got.Status.Phase)
 	}
@@ -397,12 +448,29 @@ func TestTimeoutDeletesTheJob(t *testing.T) {
 	}
 }
 
+func TestTimeoutPreservesUnregisteredSameNameJob(t *testing.T) {
+	sr := snapReq(time.Now().Add(-RequestTimeout-time.Minute), wsnapv1.SnapshotPending, "")
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr}), UID: "unregistered"}}
+	r, c := requestEnv(t, sr, wsWith(pvcVol, nil), job)
+	if got := reconcileReq(t, r, c); got.Status.Phase != wsnapv1.SnapshotFailed {
+		t.Fatalf("timed-out request phase %q", got.Status.Phase)
+	}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(job), &batchv1.Job{}); err != nil {
+		t.Fatalf("timeout deleted another actor's Job: %v", err)
+	}
+}
+
 // TestRunningJobIsNotCutOffByTheWaitTimeout (reviewer #2 finding 6): a
 // large first snapshot can run longer than the 10-minute wait timeout.
 func TestRunningJobIsNotCutOffByTheWaitTimeout(t *testing.T) {
 	sr := snapReq(time.Now().Add(-RequestTimeout-time.Minute), wsnapv1.SnapshotRunning, "mover")
-	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr})}}
-	r, c := requestEnv(t, sr, job, wsWith(pvcVol, nil), boundClaim())
+	job := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: requestJobName(request{sr}), UID: "job-uid",
+		Labels: map[string]string{wsnapv1.LabelJob: wsnapv1.JobMover},
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: wsnapv1.GroupVersion.String(), Kind: "WorkspaceSnapshot",
+			Name: sr.Name, UID: sr.UID, Controller: ptr.To(true)}}}}
+	ws := wsWith(pvcVol, nil)
+	ws.Status.Jobs = []wsnapv1.JobRef{workspace.JobRef(job)}
+	r, c := requestEnv(t, sr, job, ws, boundClaim())
 	if got := reconcileReq(t, r, c); got.Status.Phase != wsnapv1.SnapshotRunning {
 		t.Fatalf("a running job was failed by the wait timeout: %+v", got.Status)
 	}
