@@ -84,6 +84,28 @@ func handle(t *testing.T, h *Handler, p *corev1.Pod) admission.Response {
 		Namespace: p.Namespace, Operation: admissionv1.Create, Object: runtime.RawExtension{Raw: raw}}})
 }
 
+func TestExistingWorkspaceRejectsDifferentPodRepository(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := clientgoscheme.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := wsnapv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	ws := &wsnapv1.Workspace{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "ws"},
+		Spec: wsnapv1.WorkspaceSpec{RepositoryName: "repo"}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(ws).Build()
+	h := &Handler{Config: cfg, Reader: c, Decoder: admission.NewDecoder(scheme)}
+	p := labeledPod(func(p *corev1.Pod) { p.Labels[wsnapv1.LabelRepository] = "other-repo" })
+	if r := handle(t, h, p); r.Allowed || !strings.Contains(r.Result.Message, "workspace ws uses repository repo, but pod asks for other-repo") {
+		t.Fatalf("mismatched Pod admission = allowed %v, message %q", r.Allowed, r.Result.Message)
+	}
+	p.Labels[wsnapv1.LabelRepository] = "repo"
+	if r := handle(t, h, p); !r.Allowed {
+		t.Fatalf("matching Pod was refused: %s", r.Result.Message)
+	}
+}
+
 func TestWorkerModeRefusesReadWriteOncePodClaims(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)

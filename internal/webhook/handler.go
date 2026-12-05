@@ -35,6 +35,10 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 	if name := pod.Labels[wsnapv1.LabelWorkspace]; name != "" && h.Reader != nil {
 		var ws wsnapv1.Workspace
 		if err := h.Reader.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: name}, &ws); err == nil {
+			if ws.Spec.RepositoryName != pod.Labels[wsnapv1.LabelRepository] {
+				return admission.Denied(fmt.Sprintf("wsnap: workspace %s uses repository %s, but pod asks for %s",
+					name, ws.Spec.RepositoryName, pod.Labels[wsnapv1.LabelRepository]))
+			}
 			cfg.ExecutionMode = ws.Spec.ExecutionMode()
 		} else if !apierrors.IsNotFound(err) {
 			return admission.Errored(http.StatusServiceUnavailable, err)

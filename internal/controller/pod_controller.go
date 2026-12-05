@@ -3,6 +3,7 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -106,8 +107,21 @@ func (r *PodReconciler) ensureWorkspace(ctx context.Context, id workspace.Identi
 			Labels: map[string]string{wsnapv1.LabelManagedBy: wsnapv1.ManagedByValue}},
 		Spec: wsnapv1.WorkspaceSpec{RepositoryName: id.Repository},
 	}
-	if err := r.Create(ctx, &ws); err != nil && !apierrors.IsAlreadyExists(err) {
-		return err
+	if err := r.Create(ctx, &ws); err != nil {
+		if !apierrors.IsAlreadyExists(err) {
+			return err
+		}
+		// A Pod that names an existing workspace but a different repository
+		// cannot receive broker credentials. Do not let the reconciler
+		// protect its PV or record that Pod as the workspace's writer.
+		var existing wsnapv1.Workspace
+		if err := r.Reader.Get(ctx, client.ObjectKey{Namespace: id.Namespace, Name: id.Name}, &existing); err != nil {
+			return err
+		}
+		if existing.Spec.RepositoryName != id.Repository {
+			return fmt.Errorf("workspace %s/%s uses repository %s, but pod asks for %s", id.Namespace, id.Name,
+				existing.Spec.RepositoryName, id.Repository)
+		}
 	}
 	return nil
 }
