@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 
+	admissionv1 "k8s.io/api/admission/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -30,6 +31,20 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 	}
 	if pod.Namespace == "" {
 		pod.Namespace = req.Namespace // generateName Pods have no namespace yet
+	}
+	if req.Operation == admissionv1.Update && req.SubResource == "" {
+		var old corev1.Pod
+		if err := h.Decoder.DecodeRaw(req.OldObject, &old); err != nil {
+			return admission.Errored(http.StatusBadRequest, err)
+		}
+		_, wasWorkspace := old.Labels[wsnapv1.LabelWorkspace]
+		_, isWorkspace := pod.Labels[wsnapv1.LabelWorkspace]
+		if wasWorkspace || isWorkspace {
+			if key := changedPodIdentity(&old, &pod); key != "" {
+				return admission.Denied(fmt.Sprintf("wsnap: %s is immutable after Pod creation", key))
+			}
+		}
+		return admission.Allowed("")
 	}
 	cfg := h.Config
 	if name := pod.Labels[wsnapv1.LabelWorkspace]; name != "" && h.Reader != nil {
@@ -73,6 +88,21 @@ func (h *Handler) Handle(ctx context.Context, req admission.Request) admission.R
 		return admission.Errored(http.StatusInternalServerError, err)
 	}
 	return admission.PatchResponseFromRaw(req.Object.Raw, raw)
+}
+
+func changedPodIdentity(old, current *corev1.Pod) string {
+	for _, key := range []string{wsnapv1.LabelWorkspace, wsnapv1.LabelRepository, wsnapv1.LabelJob,
+		wsnapv1.LabelJobWorkspace, wsnapv1.LabelManagedBy} {
+		if old.Labels[key] != current.Labels[key] {
+			return key
+		}
+	}
+	for _, key := range []string{wsnapv1.AnnotationVolume, wsnapv1.AnnotationSidecar} {
+		if old.Annotations[key] != current.Annotations[key] {
+			return key
+		}
+	}
+	return ""
 }
 
 // unsupportedClaim rejects standalone PVC modes that cannot supply the
