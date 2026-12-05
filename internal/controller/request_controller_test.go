@@ -366,6 +366,23 @@ func TestOneJobPerVolume(t *testing.T) {
 	}
 }
 
+func TestRequestWaitsForRegisteredJobDespiteMetadataEdits(t *testing.T) {
+	busy := &batchv1.Job{ObjectMeta: metav1.ObjectMeta{Namespace: testNS, Name: "busy-job", UID: "busy-uid"}}
+	ws := wsWith(pvcVol, nil)
+	ws.Status.Jobs = []wsnapv1.JobRef{{Name: busy.Name, UID: string(busy.UID), Kind: wsnapv1.JobRestorer,
+		ClaimName: "data", ClaimUID: "uid-data", VolumeName: "pv-1", VolumeUID: "uid-pv-1"}}
+	sr := snapReq(time.Now(), "", "")
+	r, c := requestEnv(t, sr, ws, boundClaim(), busy)
+	got := reconcileReq(t, r, c)
+	var jobs batchv1.JobList
+	if err := c.List(context.Background(), &jobs); err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs.Items) != 1 || got.Status.Phase != wsnapv1.SnapshotPending {
+		t.Fatalf("started another Job beside a registered restorer after its metadata changed: %d Jobs, phase %q", len(jobs.Items), got.Status.Phase)
+	}
+}
+
 // TestTimeoutDeletesTheJob (finding R5): a request still waiting at the
 // timeout fails, and any Job created for it is removed.
 func TestTimeoutDeletesTheJob(t *testing.T) {
