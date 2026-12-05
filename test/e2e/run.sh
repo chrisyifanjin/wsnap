@@ -1479,6 +1479,10 @@ spec:
 EOF
 }
 worker_job_of() { kubectl -n "$NS" get jobs -l "wsnap.dev/job=worker,wsnap.dev/job-workspace=$1" -o jsonpath='{.items[0].metadata.name}' 2>/dev/null; }
+worker_job_replaced() {
+	local uid
+	uid=$(kubectl -n "$NS" get job "$1" -o jsonpath='{.metadata.uid}' 2>/dev/null) && [[ -n $uid && $uid != "$2" ]]
+}
 worker_pod_node() { kubectl -n "$NS" get pods -l "wsnap.dev/job=worker,wsnap.dev/job-workspace=$1" -o jsonpath='{.items[0].spec.nodeName}' 2>/dev/null; }
 # A worker Job has TTL 0: once it succeeds, Kubernetes deletes it.
 job_succeeded_or_gone() { [[ $(kubectl -n "$NS" get job "$1" -o jsonpath='{.status.succeeded}' 2>/dev/null) == 1 ]] || not_found -n "$NS" job "$1"; }
@@ -1505,6 +1509,13 @@ scenario_worker() {
 	wait_for 90 "live snapshot by the worker" req_is wssnap wk-live Succeeded
 	[[ $(req_field wssnap wk-live .status.executor) == worker ]] || die "live request not served by the worker"
 	pass "WorkspaceSnapshot on a live workload: the separate worker took $(req_field wssnap wk-live .status.snapshotID)"
+	local job_uid; job_uid=$(kubectl -n "$NS" get job "$job" -o jsonpath='{.metadata.uid}')
+	kubectl -n "$NS" annotate job "$job" wsnap.dev/target-pod-uid=wrong-pod --overwrite >/dev/null
+	wait_for 120 "worker Job replaced after its target UID changed" worker_job_replaced "$job" "$job_uid"
+	apply_request wssnap wk-recovered ws-wk >/dev/null
+	wait_for 120 "replacement worker snapshot" req_is wssnap wk-recovered Succeeded
+	[[ $(req_field wssnap wk-recovered .status.executor) == worker ]] || die "replacement worker did not serve a live request"
+	pass "edited worker Job identity was replaced; the replacement took a live snapshot"
 
 	# Write, then stop at once: the final snapshot must wait for the
 	# workload and include this write.

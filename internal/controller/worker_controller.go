@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	batchv1 "k8s.io/api/batch/v1"
@@ -79,23 +80,25 @@ func (r *WorkerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctr
 	name := workerJobName(pod.Namespace, &pod)
 	var existing batchv1.Job
 	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: pod.Namespace, Name: name}, &existing); err == nil {
-		if existing.Annotations[wsnapv1.AnnotationTargetPodUID] != string(pod.UID) ||
-			existing.Annotations[wsnapv1.AnnotationVolumeName] != vol.VolumeName {
-			return ctrl.Result{}, fmt.Errorf("worker job %s does not match pod %s and its volume", name, pod.Name)
-		}
-		if jobFinished(&existing) {
-			// The worker was evicted or failed while its workload still
-			// runs. Foreground deletion lets the old Pod release its mount
-			// before a replacement Job with the same name is created.
-			fg := metav1.DeletePropagationForeground
-			if err := r.Delete(ctx, &existing, &client.DeleteOptions{PropagationPolicy: &fg}); client.IgnoreNotFound(err) != nil {
+		registered := slices.ContainsFunc(ws.Status.Jobs, func(ref wsnapv1.JobRef) bool {
+			return ref.Kind == wsnapv1.JobWorker && workspace.JobRefMatches(ref, &existing) &&
+				ref.TargetPodName == pod.Name && ref.TargetPodUID == string(pod.UID) &&
+				ref.ClaimName == vol.ClaimName && ref.ClaimUID == vol.ClaimUID &&
+				ref.VolumeName == vol.VolumeName && ref.VolumeUID == vol.VolumeUID
+		})
+		if !registered || jobFinished(&existing) {
+			// A finished worker needs replacing while the workload runs.
+			// A same-name Job whose registered identity or metadata changed
+			// cannot receive broker credentials. Foreground deletion releases
+			// its PVC mount before a new worker is created.
+			fg, uid := metav1.DeletePropagationForeground, existing.UID
+			if err := r.Delete(ctx, &existing, &client.DeleteOptions{PropagationPolicy: &fg,
+				Preconditions: &metav1.Preconditions{UID: &uid}}); client.IgnoreNotFound(err) != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
 		}
-		// A running Job still goes through createJob: it keeps the Job only
-		// if it is registered, and replaces one that a crash left
-		// unregistered (or that a namespace user created under this name).
+		// createJob checks the same registration again before reusing it.
 	} else if !apierrors.IsNotFound(err) {
 		return ctrl.Result{}, err
 	}
