@@ -2,12 +2,14 @@ package controller
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	wsnapv1 "github.com/chrisyifanjin/wsnap/api/v1alpha1"
 	"github.com/chrisyifanjin/wsnap/internal/workspace"
@@ -28,6 +30,53 @@ func workerReconciler(t *testing.T, claim *corev1.PersistentVolumeClaim) (*Worke
 		return &out
 	}
 	return r, pod, get
+}
+
+func TestWorkerReplacesJobAfterItsIdentityIsEdited(t *testing.T) {
+	r, pod, ws := workerReconciler(t, boundClaim())
+	r.Client = &workerJobUIDClient{Client: r.Client}
+	key := types.NamespacedName{Namespace: testNS, Name: pod.Name}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	jobKey := types.NamespacedName{Namespace: testNS, Name: workerJobName(testNS, pod)}
+	var job batchv1.Job
+	if err := r.Get(context.Background(), jobKey, &job); err != nil {
+		t.Fatal(err)
+	}
+	job.Annotations[wsnapv1.AnnotationTargetPodUID] = "wrong-pod"
+	if err := r.Update(context.Background(), &job); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatalf("worker did not recover from edited Job identity: %v", err)
+	}
+	if err := r.Get(context.Background(), jobKey, &batchv1.Job{}); err == nil {
+		t.Fatal("worker kept a Job with a changed target Pod UID")
+	}
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Get(context.Background(), jobKey, &job); err != nil {
+		t.Fatal(err)
+	}
+	if job.Annotations[wsnapv1.AnnotationTargetPodUID] != string(pod.UID) || len(ws().Status.Jobs) < 2 ||
+		ws().Status.Jobs[len(ws().Status.Jobs)-1].UID != string(job.UID) {
+		t.Fatalf("replacement worker identity was not registered: Job %v, registrations %+v", job.Annotations, ws().Status.Jobs)
+	}
+}
+
+type workerJobUIDClient struct {
+	client.Client
+	next int
+}
+
+func (c *workerJobUIDClient) Create(ctx context.Context, obj client.Object, opts ...client.CreateOption) error {
+	if job, ok := obj.(*batchv1.Job); ok {
+		c.next++
+		job.UID = types.UID(fmt.Sprintf("worker-%d", c.next))
+	}
+	return c.Client.Create(ctx, obj, opts...)
 }
 
 func TestWorkerJobSharesTheWorkloadsNodeAndClaim(t *testing.T) {
