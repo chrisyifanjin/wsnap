@@ -298,7 +298,7 @@ func (r *RequestReconciler) startJob(ctx context.Context, sr request, ws *wsnapv
 	}
 	// One wsnap Job per volume: two restorers, or a restorer and a mover,
 	// would share .wsnap/staging and interleave their writes.
-	if busy, err := r.otherJobOnVolume(ctx, ws.Namespace, claim.Spec.VolumeName, requestJobName(sr)); err != nil {
+	if busy, err := r.otherJobOnVolume(ctx, ws.Namespace, ws.Name, claim.Spec.VolumeName, requestJobName(sr)); err != nil {
 		return ctrl.Result{}, err
 	} else if busy != "" {
 		st := sr.Status()
@@ -380,9 +380,33 @@ func (r *RequestReconciler) checkJob(ctx context.Context, sr request, recheck ct
 }
 
 // otherJobOnVolume names another unfinished wsnap Job on the volume, or "".
-func (r *RequestReconciler) otherJobOnVolume(ctx context.Context, namespace, volumeName, self string) (string, error) {
+func (r *RequestReconciler) otherJobOnVolume(ctx context.Context, namespace, workspaceName, volumeName, self string) (string, error) {
 	if volumeName == "" {
 		return "", nil
+	}
+	// Job labels and annotations can change while its Pod still holds the
+	// claim. The controller's registration preserves the intended volume
+	// and Job UID outside that mutable metadata. Read it after taking the
+	// per-volume lock, so another request's newly registered Job is seen.
+	var ws wsnapv1.Workspace
+	if err := r.Reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: workspaceName}, &ws); err != nil {
+		return "", err
+	}
+	for _, ref := range ws.Status.Jobs {
+		if ref.VolumeName != volumeName || ref.Name == self {
+			continue
+		}
+		var job batchv1.Job
+		err := r.Reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: ref.Name}, &job)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if string(job.UID) == ref.UID && !jobFinished(&job) {
+			return job.Name, nil
+		}
 	}
 	var jobs batchv1.JobList
 	if err := r.Reader.List(ctx, &jobs, client.InNamespace(namespace), client.MatchingLabels{wsnapv1.LabelManagedBy: wsnapv1.ManagedByValue}); err != nil {

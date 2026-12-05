@@ -476,6 +476,10 @@ PVC identity and provisioning checks:
   annotation cannot hide it, and more than 20 active Jobs keep their
   registrations (`TestWritersWaitForAJobOnTheirVolume`,
   `TestJobRegistryKeepsMoreThanTwentyActiveJobs`).
+- An idle snapshot or restore request also checks registered active Jobs
+  before creating another Job on the PVC. Editing the first Job's labels or
+  volume annotation cannot make the volume appear idle
+  (`TestRequestWaitsForRegisteredJobDespiteMetadataEdits`).
 - A mover or restorer checks every live Pod in its namespace before it
   receives credentials. A Pod that mounted the claim after the controller
   started the Job blocks it even without workspace labels or the usual
