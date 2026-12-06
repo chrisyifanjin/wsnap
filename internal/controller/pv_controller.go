@@ -436,8 +436,12 @@ func (r *PVReconciler) reclaim(ctx context.Context, pv *corev1.PersistentVolume)
 		return fmt.Errorf("volume %s changed before reclaim; retrying with its current state", pv.Name)
 	}
 	original := corev1.PersistentVolumeReclaimPolicy(cur.Annotations[wsnapv1.AnnotationOriginalReclaimPolicy])
-	if original == "" {
-		original = corev1.PersistentVolumeReclaimDelete
+	switch original {
+	case corev1.PersistentVolumeReclaimDelete, corev1.PersistentVolumeReclaimRetain, corev1.PersistentVolumeReclaimRecycle:
+	default:
+		// An absent or corrupted annotation gives us no authority to
+		// choose a destructive reclaim policy for the retained data.
+		return fmt.Errorf("volume %s has unknown original reclaim policy %q; keeping it", cur.Name, original)
 	}
 	patch := client.MergeFromWithOptions(cur.DeepCopy(), client.MergeFromWithOptimisticLock{})
 	delete(cur.Labels, wsnapv1.LabelProtected)

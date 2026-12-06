@@ -12,6 +12,7 @@
 #   requests   control-plane CRs and data-plane files: capture/restore in the Pod or by a Job, fork
 #   chaos      broker down, leader killed mid-rescue, storage outage, sidecar SIGKILL, crash + replacement race
 #   rescue_deletion  deleting a Workspace mid-rescue stops its mover and releases its protected PV
+#   unknown_policy   a protected PV stays retained if its original reclaim policy annotation is lost
 #   request_deletion deleting a request stops its idle mover Job and releases the PVC
 #   tls        broker with an operator's certificate: sidecars and Jobs verify its CA; plain HTTP and an untrusted CA are refused
 #              (every other scenario runs over the TLS certificate that the broker manages itself)
@@ -479,6 +480,29 @@ scenario_pvc() {
 	pass "cold restore into a new PVC returned the latest data"
 	kubectl -n "$NS" delete pod pvc-3 --wait=true >/dev/null
 	kubectl -n "$NS" delete pvc pvc-b >/dev/null
+}
+
+scenario_unknown_policy() {
+	log "unknown policy: a lost original reclaim policy keeps the released PV"
+	fresh_workspace ws-unknown-policy
+	apply_pvc unknown-policy-a >/dev/null
+	apply_pod unknown-policy-1 ws-unknown-policy kopia-s3 pvc:unknown-policy-a yes >/dev/null
+	wait_for 180 "unknown-policy-1 ready" pod_ready unknown-policy-1
+	write_file unknown-policy-1 /workspace/data.txt retained
+	local pv; pv=$(pv_of unknown-policy-a)
+	kubectl -n "$NS" delete pod unknown-policy-1 --wait=true >/dev/null
+	[[ $(ws_field ws-unknown-policy .status.lastSnapshot.final) == true ]] || die "no final snapshot before testing the reclaim policy"
+	kubectl annotate pv "$pv" wsnap.dev/original-reclaim-policy- >/dev/null
+	kubectl -n "$NS" delete pvc unknown-policy-a --wait=true >/dev/null
+	wait_for 120 "PV $pv released" pv_phase_is "$pv" Released
+	sleep 12 # allow the PV reconciler to process the Released event
+	pv_policy_is "$pv" Retain || die "PV $pv lost Retain without a known original policy"
+	[[ $(kubectl get pv "$pv" -o jsonpath='{.metadata.labels.wsnap\.dev/protected}') == true ]] ||
+		die "PV $pv lost protection without a known original policy"
+	pass "released PV $pv stayed protected with Retain after its original policy annotation was lost"
+	kubectl annotate pv "$pv" wsnap.dev/original-reclaim-policy=Delete >/dev/null
+	wait_for 120 "PV $pv reclaimed after restoring policy" pv_gone "$pv"
+	pass "restoring the recorded Delete policy let Kubernetes reclaim PV $pv"
 }
 
 release_job_exit_code() {
@@ -1407,7 +1431,7 @@ group() {
 	case $1 in
 	controlplane) echo webhook gateway tls multinode ;;
 	volumes) echo storage_policy workspace_identity pvc ephemeral sandbox emptydir singlewriter requests ;;
-	failures) echo chaos rescue_deletion request_deletion ;;
+	failures) echo chaos rescue_deletion request_deletion unknown_policy ;;
 	worker) echo worker ;;
 	runtimes) echo runtimes ;;
 	kata) echo kata ;;
