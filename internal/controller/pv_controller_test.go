@@ -194,6 +194,27 @@ func TestOriginallyRetainedVolumeStaysRetained(t *testing.T) {
 	}
 }
 
+func TestUnknownOriginalPolicyKeepsReleasedVolume(t *testing.T) {
+	for _, original := range []string{"", "invalid"} {
+		t.Run(original, func(t *testing.T) {
+			pv := releasedPV(map[string]string{
+				workspace.AnnotationWriterPod: "u1", workspace.AnnotationFinalPod: "u1",
+				wsnapv1.AnnotationOriginalReclaimPolicy: original,
+			})
+			r, c := newPVReconciler(t, testWorkspace(), pv)
+			_, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: pv.Name}})
+			if err == nil {
+				t.Fatal("reclaimed volume without a known original policy")
+			}
+			got := getPV(t, c)
+			if got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain ||
+				got.Labels[wsnapv1.LabelProtected] != "true" {
+				t.Fatalf("unknown original policy %q lost protection: %+v", original, got)
+			}
+		})
+	}
+}
+
 func TestReclaimRejectsReboundVolumeFromStaleCache(t *testing.T) {
 	r, c := newPVReconciler(t, testWorkspace(), releasedPV(map[string]string{
 		workspace.AnnotationWriterPod: "u1", workspace.AnnotationFinalPod: "u1",
