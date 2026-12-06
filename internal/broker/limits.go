@@ -126,24 +126,26 @@ func (c *CachingAuthenticator) Authenticate(ctx context.Context, token string) (
 		return id, err // an outage, not a verdict on the token
 	}
 	if err != nil {
-		c.mu.Lock()
-		if c.cache == nil {
-			c.cache = map[[32]byte]cachedIdentity{}
-		}
-		c.cache[key] = cachedIdentity{err: err, expires: now.Add(failureTTL)}
-		c.mu.Unlock()
+		c.remember(key, id, err, failureTTL)
 		return id, err
 	}
+	c.remember(key, id, nil, c.TTL)
+	return id, nil
+}
+
+// remember evicts expired successes and rejections before inserting a new
+// result. A stream of unique rejected tokens must not grow the cache forever.
+func (c *CachingAuthenticator) remember(key [32]byte, id Identity, err error, ttl time.Duration) {
+	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.cache == nil {
 		c.cache = map[[32]byte]cachedIdentity{}
 	}
 	for k, e := range c.cache {
-		if now.After(e.expires) {
+		if !now.Before(e.expires) {
 			delete(c.cache, k)
 		}
 	}
-	c.cache[key] = cachedIdentity{id: id, expires: now.Add(c.TTL)}
-	return id, nil
+	c.cache[key] = cachedIdentity{id: id, err: err, expires: now.Add(ttl)}
 }

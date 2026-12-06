@@ -1659,6 +1659,24 @@ func TestGarbageTokensDoNotFloodTheAPIServer(t *testing.T) {
 	}
 }
 
+func TestExpiredRejectedTokensAreEvicted(t *testing.T) {
+	reviews := 0
+	auth := &CachingAuthenticator{Next: rejectAll{&reviews}, TTL: time.Minute}
+	if _, err := auth.Authenticate(context.Background(), "old-bad-token"); err == nil {
+		t.Fatal("rejected token was accepted")
+	}
+	for key, entry := range auth.cache {
+		entry.expires = time.Now().Add(-time.Second)
+		auth.cache[key] = entry
+	}
+	if _, err := auth.Authenticate(context.Background(), "new-bad-token"); err == nil {
+		t.Fatal("second rejected token was accepted")
+	}
+	if len(auth.cache) != 1 || reviews != 2 {
+		t.Fatalf("expired rejection remained cached: %d entries after %d reviews", len(auth.cache), reviews)
+	}
+}
+
 // countValid counts reviews and defers to valid for known test tokens.
 type countValid struct {
 	n     *int
